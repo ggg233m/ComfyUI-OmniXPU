@@ -12,6 +12,19 @@ from pathlib import Path
 
 _MARKER = "__omnixpu_sparse_eligibility_original__"
 
+# Sink-range adaptation is separate from the eligibility patch: it replaces a
+# whole method, so it gets its own marker and can be enabled independently.
+_SINKS_MARKER = "__omnixpu_precise_sink_original__"
+_SELECTION_MARKER = "__omnixpu_selection_original__"
+_SINK_MODE = "exact_kv_precise"
+_SINK_MODE_TOOLTIP_SUFFIX = (
+    " exact_kv_precise: same as exact_kv_and_rows but the exact-KV window stops at the "
+    "first reference segment, so reference rows participate in sparse selection instead "
+    "of being forced exact. Use it when a reference video occupies the ref slots; tau "
+    "then actually changes the keep rate, at the cost of attending reference rows "
+    "approximately."
+)
+
 
 def _extend_device_guard(function, tensor_name):
     """Change one explicit CUDA exclusion while retaining the upstream body."""
@@ -49,6 +62,122 @@ def _extend_device_guard(function, tensor_name):
     return adapted
 
 
+def _adapt_sinks(patch_cls):
+    """Add the exact_kv_precise sink mode without editing ComfyUI's file.
+
+    Upstream pins every packed row before the target `video` segment as an exact
+    KV sink, which assumes the prefix is ~3% of the sequence (text plus one image
+    plus audio). MiniMax-H3 packs reference *videos* into the same ref_img region,
+    so a 227-frame reference alone occupies 534 blocks - 29% of a 118,576-token
+    pass, 42% of an 81,724-token one - and tau stops having any effect.
+
+    The precise mode truncates the sink at the first reference segment. The
+    audio query window still ends at the target video start: it is a different
+    bound, and reusing the truncated one would collapse it to an empty interval
+    because the target audio segment starts after the video segment begins.
+    """
+    original = patch_cls.sinks
+    if hasattr(original, _SINKS_MARKER):
+        return True, "already adapted"
+
+    def sinks(self, transformer_options, tokens):
+        layout = transformer_options.get("minimax_h3_layout")
+        if self.sink_conditioning == "off" or layout is None:
+            return (0, 0), (0, 0)
+        if layout.seq_len != tokens:
+            # Dropping every sink silently would be a quality cliff with no trace.
+            self.log_once(("sink-seq-mismatch", layout.seq_len, tokens),
+                          f"layout seq_len {layout.seq_len} != {tokens} tokens; "
+                          f"sink conditioning disabled for this call")
+            return (0, 0), (0, 0)
+        video = next(((a, b) for a, b, kind in layout.segments if kind == "video"), None)
+        if video is None or video[0] <= 0:
+            return (0, 0), (0, 0)
+        sink_end = video[0]
+        if self.sink_conditioning == _SINK_MODE:
+            for start, _end, kind in layout.segments:
+                if kind in ("ref_img", "ref_audio"):
+                    sink_end = start
+                    break
+        # Upstream keeps the tile size as a module constant, not an attribute.
+        block = getattr(sys.modules.get(patch_cls.__module__), "BLOCK_SIZE", 64) or 64
+        sink_blocks = (0, (sink_end + block - 1) // block)
+        if self.sink_conditioning not in ("exact_kv_and_rows", _SINK_MODE):
+            return sink_blocks, (0, 0)
+        video_blocks = (0, (video[0] + block - 1) // block)
+        audio = next(((a, b) for a, b, kind in layout.segments if kind == "audio"), None)
+        if audio is None:
+            return sink_blocks, (0, video_blocks[1])
+        return sink_blocks, (audio[0] // block, video_blocks[1])
+
+    setattr(sinks, _SINKS_MARKER, original)
+    patch_cls.sinks = sinks
+    return True, ""
+
+
+def _adapt_node_schema(node_cls):
+    """Adapt the node schema for XPU in one place.
+
+    Two independent changes are needed and both live on define_schema, so they
+    are applied by a single wrapper. Wrapping twice would leave whichever ran
+    last in charge, and the earlier one would silently disappear.
+
+    1. sink_conditioning gains exact_kv_precise. Upstream pins every packed row
+       before the target `video` segment as an exact KV sink, assuming a ~3%
+       prefix. MiniMax-H3 packs reference *videos* into the ref_img region, so a
+       227-frame reference occupies 534 blocks - 29% of a 118,576-token pass -
+       and tau stops having any effect. The precise mode truncates the sink at
+       the first reference segment.
+    2. The `vsa` method is hidden. VSA needs 3D video-cube tiling and a learned
+       coarse branch; this file's producer is plain block-sparse and upstream
+       reaches it through a CUDA-only build, so a VSA checkpoint would fail on
+       the first block rather than degrade gracefully.
+    """
+    define_schema = node_cls.define_schema
+    _target = getattr(define_schema, "__func__", define_schema)
+    if hasattr(_target, _SINKS_MARKER):
+        return True, "already adapted"
+
+    def patched_define_schema(cls):
+        schema = define_schema.__func__(cls) if hasattr(define_schema, "__func__") else define_schema(cls)
+        notes = []
+        for item in getattr(schema, "inputs", ()):
+            item_id = getattr(item, "id", None)
+            if item_id == "sink_conditioning":
+                options = list(getattr(item, "options", ()) or ())
+                if _SINK_MODE not in options:
+                    if options and options[-1] == "off":
+                        options.insert(len(options) - 1, _SINK_MODE)
+                    else:
+                        options.append(_SINK_MODE)
+                    item.options = options
+                    tooltip = getattr(item, "tooltip", "") or ""
+                    if _SINK_MODE not in tooltip:
+                        item.tooltip = tooltip + _SINK_MODE_TOOLTIP_SUFFIX
+                    notes.append("sink mode added")
+            elif item_id == "selection":
+                options = list(getattr(item, "options", ()) or ())
+                kept = [o for o in options if getattr(o, "key", None) != "vsa"]
+                if len(kept) != len(options):
+                    item.options = kept
+                    tooltip = getattr(item, "tooltip", "") or ""
+                    vsa_sentence = ("vsa: Video Sparse Attention (FastVideo) uses 3D video-cube tiling "
+                                    "and a learned coarse attention branch; requires FastH3 model weights.")
+                    if vsa_sentence in tooltip:
+                        item.tooltip = tooltip.replace(vsa_sentence, "").replace("  ", " ").strip()
+                    notes.append("vsa hidden")
+        return schema
+
+    patched_define_schema = classmethod(patched_define_schema)
+    # Mark the underlying function too: define_schema is read back as a
+    # classmethod, and getattr on that wrapper does not see function attributes.
+    _impl = patched_define_schema.__func__
+    setattr(_impl, _SINKS_MARKER, define_schema)
+    setattr(patched_define_schema, _SINKS_MARKER, define_schema)
+    node_cls.define_schema = patched_define_schema
+    return True, ""
+
+
 def _upstream_module():
     # ComfyUI's file loader registers this built-in as nodes_sparse_attention,
     # whereas a normal package import creates a separate module object.
@@ -68,23 +197,42 @@ def _upstream_module():
 
 
 def apply():
+    # The schema and sink adaptations are pure Python and do not depend on the
+    # Kitchen sparse API: they rewrite how the node presents its options and how
+    # it computes the sink range. Apply them first, so a missing sol_attn only
+    # disables the DG2 execution path instead of silently dropping these too.
+    upstream = None
+    try:
+        upstream = _upstream_module()
+        patch_cls = upstream.SparseAttnPatch
+        node_cls = upstream.BlockSparseAttention
+    except (AttributeError, ImportError, OSError, ValueError) as exc:
+        return False, f"upstream sparse node is unavailable: {exc}"
+
+    adapted_schema, schema_note = _adapt_node_schema(node_cls)
+    adapted_sink, sink_note = _adapt_sinks(patch_cls)
+    notes = [n for n in (schema_note, sink_note) if n]
+    if not adapted_schema or not adapted_sink:
+        return False, "XPU sparse adaptation failed: " + "; ".join(notes)
+
     try:
         import comfy_kitchen as ck
         if not ck.sol_attn_is_available():
             return False, "complete native XPU Sol API is unavailable"
-        upstream = _upstream_module()
         functions = (upstream._ineligible, upstream.h3_eligible)
-        if all(hasattr(f, _MARKER) for f in functions):
-            return True, "already patched"
-        if any(hasattr(f, _MARKER) for f in functions):
+        patched_eligibility = all(hasattr(f, _MARKER) for f in functions)
+        if not patched_eligibility and any(hasattr(f, _MARKER) for f in functions):
             return False, "upstream sparse eligibility is partially patched"
         # Build both replacements before changing either module binding.
-        generic = _extend_device_guard(functions[0], "q")
-        h3 = _extend_device_guard(functions[1], "x")
+        generic = None if patched_eligibility else _extend_device_guard(functions[0], "q")
+        h3 = None if patched_eligibility else _extend_device_guard(functions[1], "x")
     except (ImportError, AttributeError, OSError, TypeError, ValueError, SyntaxError) as exc:
         return False, f"upstream sparse eligibility is unsupported: {exc}"
-    upstream._ineligible, upstream.h3_eligible = generic, h3
-    return True, ""
+
+    if not patched_eligibility:
+        upstream._ineligible, upstream.h3_eligible = generic, h3
+    return True, "; ".join(notes)
+
 
 
 
