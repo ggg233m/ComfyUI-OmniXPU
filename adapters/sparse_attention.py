@@ -16,6 +16,7 @@ _MARKER = "__omnixpu_sparse_eligibility_original__"
 # whole method, so it gets its own marker and can be enabled independently.
 _SINKS_MARKER = "__omnixpu_precise_sink_original__"
 _SELECTION_MARKER = "__omnixpu_selection_original__"
+_EXECUTOR_MARKER = "__omnixpu_executor_original__"
 _SINK_MODE = "exact_kv_precise"
 _SINK_MODE_TOOLTIP_SUFFIX = (
     " exact_kv_precise: same as exact_kv_and_rows but the exact-KV window stops at the "
@@ -178,6 +179,50 @@ def _adapt_node_schema(node_cls):
     return True, ""
 
 
+def _adapt_executor(upstream):
+    """Route H3 sparse attention through the DG2 kernel on XPU.
+
+    Upstream's h3_sparse_attention builds Q/K/V through comfy_kitchen's chunked
+    INT8 producer, which is a CUDA build here, so on XPU the call fails before
+    any sparse work happens. This wrapper keeps the upstream body for CUDA and
+    hands XPU tensors to xpu_h3_attention, which projects in bf16 and calls the
+    DG2 dpas kernel with a route mask.
+
+    VSA is refused rather than forwarded: it needs 3D video-cube tiling and a
+    learned coarse branch, neither of which this producer implements, and a
+    VSA-distilled checkpoint would produce wrong output instead of raising.
+    """
+    original = upstream.h3_sparse_attention
+    if hasattr(original, _EXECUTOR_MARKER):
+        return True, "already adapted"
+
+    def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch, block_index):
+        x_tensor = x[0] if isinstance(x, list) else x
+        n_tokens = int(x_tensor.shape[0])
+        device_type = x_tensor.device.type
+        del x_tensor
+        if device_type == "xpu":
+            if patch.vsa:
+                patch.log_once(("vsa-xpu", n_tokens),
+                               f"VSA has no XPU producer; running dense at {n_tokens} tokens")
+                return None
+            sink, sink_q = patch.sinks(transformer_options, n_tokens)
+            out = xpu_h3_attention(attn, x, rope_freqs, patch.tau,
+                                   patch.topk_ratio, sink, sink_q)
+            if out is not None:
+                patch.log_once(("producer-xpu", n_tokens),
+                               f"DG2 sparse attention: {n_tokens} tokens")
+                return out
+            patch.log_once(("producer-xpu-miss", n_tokens),
+                           f"DG2 producer declined {n_tokens} tokens; running dense")
+            return None
+        return original(attn, x, rope_freqs, transformer_options, patch, block_index)
+
+    setattr(h3_sparse_attention, _EXECUTOR_MARKER, original)
+    upstream.h3_sparse_attention = h3_sparse_attention
+    return True, ""
+
+
 def _upstream_module():
     # ComfyUI's file loader registers this built-in as nodes_sparse_attention,
     # whereas a normal package import creates a separate module object.
@@ -211,7 +256,10 @@ def apply():
 
     adapted_schema, schema_note = _adapt_node_schema(node_cls)
     adapted_sink, sink_note = _adapt_sinks(patch_cls)
-    notes = [n for n in (schema_note, sink_note) if n]
+    adapted_exec, exec_note = _adapt_executor(upstream)
+    if not adapted_exec:
+        return False, "executor adaptation failed"
+    notes = [n for n in (schema_note, sink_note, exec_note) if n]
     if not adapted_schema or not adapted_sink:
         return False, "XPU sparse adaptation failed: " + "; ".join(notes)
 
