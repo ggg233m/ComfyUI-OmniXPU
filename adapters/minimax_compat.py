@@ -13,6 +13,8 @@ _MOD_ROW_MARKER = "_omnixpu_minimax_mod_row_compat"
 
 
 _PACK_MARKER = "_omnixpu_minimax_embed_pack_compat"
+_SLICED_QKV_RUN_BLOCKS_MARKER = "_omnixpu_minimax_sliced_qkv_run_blocks"
+_SLICED_DENSE_ATTN_MARKER = "_omnixpu_minimax_sliced_dense_attn"
 
 
 def apply():
@@ -171,5 +173,63 @@ def apply():
                     break
     except Exception as exc:
         log.warning("[OmniXPU] TE-Speed safe CPU caching adapter skipped: %s", exc)
+
+    # 4. Head-group sliced QKV for MiniMax H3 dense DiT blocks (eliminates 4.75 GiB full QKV allocation)
+    try:
+        import comfy.ldm.minimax.model as mmm
+        from .sparse_attention import xpu_h3_sliced_qkv_attention, _use_h3_sliced_qkv
+
+        target_cls = getattr(mmm, "MiniMaxH3Model", None) or getattr(mmm, "MiniMaxH3", None)
+        orig_run_blocks = getattr(target_cls, "_run_blocks", None) if target_cls is not None else None
+        if orig_run_blocks is not None and not getattr(orig_run_blocks, _SLICED_QKV_RUN_BLOCKS_MARKER, False):
+            def _make_sliced_dense_forward(attn_mod, orig_fwd):
+                def _sliced_dense_forward(x, rope_freqs=None, transformer_options={}):
+                    if _use_h3_sliced_qkv():
+                        # Delegate all eligibility checks (layout, dtype, device, token
+                        # threshold, backend) to xpu_h3_sliced_qkv_attention; blocks that
+                        # route to sparse are intercepted earlier by patches_replace, so
+                        # reaching blk.attn.forward means this block is executing dense.
+                        out = xpu_h3_sliced_qkv_attention(
+                            attn_mod, x, rope_freqs, sparse=False
+                        )
+                        if out is not None:
+                            return out
+                    return orig_fwd(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+                setattr(_sliced_dense_forward, _SLICED_DENSE_ATTN_MARKER, True)
+                return _sliced_dense_forward
+
+            @functools.wraps(orig_run_blocks)
+            def _run_blocks_with_sliced_dense(self, h, t_emb, mod_segments, layout, transformer_options):
+                if not _use_h3_sliced_qkv() or getattr(h.device, "type", None) != "xpu":
+                    return orig_run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+                # Note: temporary instance-level attn_mod.forward swap is not thread-safe
+                # across concurrent forwards on the same model instance and relies on
+                # ComfyUI's serialized execution per model.
+                saved = []
+                for blk in self.blocks:
+                    attn_mod = getattr(blk, "attn", None)
+                    if attn_mod is None:
+                        continue
+                    orig_fwd = attn_mod.forward
+                    if getattr(orig_fwd, _SLICED_DENSE_ATTN_MARKER, False):
+                        continue
+                    in_dict = "forward" in attn_mod.__dict__
+                    saved.append((attn_mod, in_dict, attn_mod.__dict__.get("forward")))
+                    attn_mod.forward = _make_sliced_dense_forward(attn_mod, orig_fwd)
+                try:
+                    return orig_run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+                finally:
+                    for attn_mod, in_dict, raw_fwd in saved:
+                        if in_dict:
+                            attn_mod.__dict__["forward"] = raw_fwd
+                        else:
+                            attn_mod.__dict__.pop("forward", None)
+
+            setattr(_run_blocks_with_sliced_dense, _SLICED_QKV_RUN_BLOCKS_MARKER, True)
+            target_cls._run_blocks = _run_blocks_with_sliced_dense
+            log.info("[OmniXPU] MiniMax H3 head-group sliced QKV dense hook applied (disable with OMNIXPU_H3_SLICED_QKV=0)")
+    except Exception as exc:
+        log.warning("[OmniXPU] MiniMax H3 sliced QKV dense hook skipped: %s", exc)
 
     return True, None

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import logging
+import os
 import sys
 import textwrap
 from functools import update_wrapper
@@ -85,4 +87,584 @@ def apply():
     return True, ""
 
 
-__all__ = ["apply"]
+
+
+# ---------------------------------------------------------------------------
+# DG2 sparse execution
+#
+# Upstream routes H3 sparse attention through comfy_kitchen's sol_attn, which
+# only registers a CUDA/HIP backend, so on XPU every call is declined and H3
+# runs dense. This adapter supplies the missing XPU path: routing is computed
+# from bf16 block statistics and the DG2 dpas4 kernel skips the dropped
+# blocks. No INT8 carriers are involved -- Q/K/V stay bf16 the whole way,
+# which is what makes it faster than dense (the carrier round trip cost more
+# than sparsity saved).
+_log = logging.getLogger("ComfyUI-OmniXPU")
+_XPU_SOL_V2_LIBRARY = str(
+    Path(__file__).resolve().parent.parent / "sol_attn_dg2" / "sol_sparse_dg2_v2.pyd"
+)
+_XPU_SOL_LEGACY_LIBRARY = r"G:\AI\_sol_port_test\sol_sparse_simd16_fold_v.pyd"
+_XPU_SOL_LIBRARY = _XPU_SOL_V2_LIBRARY
+_H3_SPARSE_HEADS_PER_CALL = 14
+_xpu_sol = None
+_xpu_sol_is_v2 = False
+_xpu_sol_tried = False
+_xpu_dense_v2 = None
+_xpu_dense_v2_tried = False
+
+
+def _use_sol_v2() -> bool:
+    val = os.environ.get("OMNIXPU_SOL_V2", "1").strip().lower()
+    return val not in ("", "0", "false", "no", "off")
+
+
+def _sol_head_chunk(n_tokens: int, *, sliced: bool = False) -> int:
+    raw = os.environ.get("OMNIXPU_SOL_HEAD_CHUNK", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    # When head-group sliced QKV actually takes over (freeing ~4.5 GiB peak VRAM),
+    # hc=7 splits 14-head groups evenly (7+7, no 2-head remainder chunk) and gives
+    # LPT scheduling wider cross-head wave balancing; unsliced long sequences
+    # (>49152 tokens) keep hc=4 to trim ~180 MB scratch VRAM.
+    if sliced or n_tokens <= 49152:
+        return 7
+    return 4
+
+
+def _is_strided_128_aligned(t) -> bool:
+    return (
+        t.dim() == 4
+        and t.stride(3) == 1
+        and t.stride(1) % 128 == 0
+        and t.stride(2) % 128 == 0
+        and (t.size(0) == 1 or t.stride(0) % 128 == 0)
+    )
+
+
+def _reset_xpu_sol_cache():
+    global _xpu_sol, _xpu_sol_is_v2, _xpu_sol_tried
+    global _xpu_dense_v2, _xpu_dense_v2_tried
+    _xpu_sol = None
+    _xpu_sol_is_v2 = False
+    _xpu_sol_tried = False
+    _xpu_dense_v2 = None
+    _xpu_dense_v2_tried = False
+    _sliced_qkv_logged.clear()
+
+
+def _use_dense_v2() -> bool:
+    val = os.environ.get("OMNIXPU_DENSE_V2", "1").strip().lower()
+    return val not in ("", "0", "false", "no", "off")
+
+
+def load_xpu_dense_v2():
+    """Return the zero-copy DG2 v2 dense op (`forward_dense_bf16`), or None."""
+    global _xpu_dense_v2, _xpu_dense_v2_tried
+    if not _use_dense_v2():
+        return None
+    if _xpu_dense_v2_tried:
+        return _xpu_dense_v2
+    _xpu_dense_v2_tried = True
+    if not os.path.isfile(_XPU_SOL_V2_LIBRARY):
+        return None
+    try:
+        import torch
+        torch.ops.load_library(_XPU_SOL_V2_LIBRARY)
+        ns = torch.ops.omni_xpu_sol_attn_v2
+        if hasattr(ns, "forward_dense_bf16"):
+            _xpu_dense_v2 = ns.forward_dense_bf16
+            _log.info("[OmniXPU] Dense attention v2 op loaded (%s)", _XPU_SOL_V2_LIBRARY)
+    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
+        _log.warning("[OmniXPU] Dense attention v2 load failed (%s)", exc)
+        _xpu_dense_v2 = None
+    return _xpu_dense_v2
+
+
+def _load_xpu_sol():
+    """Import the DG2 sparse op (v2 by default, OMNIXPU_SOL_V2=0 for legacy)."""
+    global _xpu_sol, _xpu_sol_is_v2, _xpu_sol_tried
+    if _xpu_sol_tried:
+        return _xpu_sol
+    _xpu_sol_tried = True
+    try:
+        import torch
+    except ImportError:
+        _xpu_sol = None
+        return None
+
+    if _use_sol_v2() and os.path.isfile(_XPU_SOL_V2_LIBRARY):
+        try:
+            torch.ops.load_library(_XPU_SOL_V2_LIBRARY)
+            ns = torch.ops.omni_xpu_sol_attn_v2
+            if hasattr(ns, "forward_sol_bf16_into") and hasattr(ns, "forward_sol_bf16"):
+                _xpu_sol = ns
+                _xpu_sol_is_v2 = True
+                _log.info("[OmniXPU] Sol-Attn backend: dg2_v2 (%s)", _XPU_SOL_V2_LIBRARY)
+                return _xpu_sol
+        except (OSError, AttributeError, RuntimeError) as exc:
+            _log.warning(
+                "[OmniXPU] Sol-Attn v2 load failed (%s); falling back to legacy", exc
+            )
+
+    try:
+        torch.ops.load_library(_XPU_SOL_LEGACY_LIBRARY)
+        ns = torch.ops.omni_xpu_sol_attn
+        if hasattr(ns, "forward_sol_bf16"):
+            _xpu_sol = ns
+            _xpu_sol_is_v2 = False
+            _log.info("[OmniXPU] Sol-Attn backend: legacy (%s)", _XPU_SOL_LEGACY_LIBRARY)
+    except (OSError, AttributeError, RuntimeError):
+        _xpu_sol = None
+        _xpu_sol_is_v2 = False
+    return _xpu_sol
+
+
+def xpu_sol_available() -> bool:
+    return _load_xpu_sol() is not None
+
+
+_sliced_qkv_logged: set[str] = set()
+
+
+def _use_h3_sliced_qkv() -> bool:
+    val = os.environ.get("OMNIXPU_H3_SLICED_QKV", "1").strip().lower()
+    return val not in ("", "0", "false", "no", "off")
+
+
+def _h3_sliced_qkv_min_tokens() -> int:
+    raw = os.environ.get("OMNIXPU_H3_SLICED_QKV_MIN_TOKENS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return 16384
+
+
+def _h3_sliced_qkv_group_heads() -> int:
+    raw = os.environ.get("OMNIXPU_H3_SLICED_QKV_HEADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _H3_SPARSE_HEADS_PER_CALL
+
+
+def _slice_row_scale(scale, r0: int, r1: int):
+    if scale.ndim >= 1 and scale.shape[0] > 1:
+        return scale[r0:r1]
+    return scale
+
+
+def _slice_row_bias(bias, r0: int, r1: int):
+    return None if bias is None else bias[r0:r1]
+
+
+def _dense_attention_backend() -> str:
+    """Reuse adapters.attention._backend so dense sliced QKV matches startup config."""
+    try:
+        from . import attention as attn_adapter
+
+        backend = getattr(attn_adapter, "_backend", None)
+        if isinstance(backend, str) and backend:
+            return backend.lower()
+    except Exception:
+        pass
+    default_backend = "torch" if sys.platform == "win32" else "auto"
+    return os.environ.get("OMNI_ATTN_BACKEND", default_backend).lower()
+
+
+def _can_use_fused_convrot(oi8, x_t, convrot: bool, gs: int) -> bool:
+    """Honor omni_xpu_kernel.int8._can_use_dg2_convrot_fused (incl. OMNIXPU_DG2_CONVROT_FUSED=0)."""
+    if not convrot or not hasattr(oi8, "quantize_int8_convrot_fused"):
+        return False
+    can_fused = getattr(oi8, "_can_use_dg2_convrot_fused", None)
+    get_native = getattr(oi8, "_get_native", None)
+    if callable(can_fused) and callable(get_native):
+        return bool(can_fused(x_t, get_native(), convrot, gs))
+    return (
+        os.environ.get("OMNIXPU_DG2_CONVROT_FUSED", "1") != "0"
+        and gs in (64, 256)
+        and int(x_t.shape[1]) <= 16384
+    )
+
+
+def xpu_h3_sliced_qkv_attention(
+    attn,
+    x,
+    rope_freqs,
+    *,
+    sparse: bool = False,
+    tau: float = 1.0,
+    topk_ratio: float = 0.0,
+    sink_blocks=(0, 0),
+    sink_q=(0, 0),
+):
+    """Head-group sliced QKV projection + DG2 v2 zero-copy attention for MiniMax H3.
+
+    Pre-quantizes (and fuses ConvRot on) input `x` once into INT8 (~0.59 GiB at
+    T=118576), immediately frees the BF16 input (~1.19 GiB), then projects only
+    `group_heads` (default 14) heads of Q/K/V at a time (~1.19 GiB vs 4.75 GiB
+    full QKV), applies RoPE in place, and writes directly into `out` via
+    `forward_sol_bf16_into`. Matches the un-sliced INT8 path to within the
+    bf16 accumulation-order difference of smaller GEMMs (see note below), while
+    cutting peak activation VRAM by ~3.3-4.5 GiB.
+
+    Note: slicing splits one (N=21504) GEMM into several smaller ones, so the
+    oneDNN kernel may pick a different K-blocking and accumulate in a different
+    fp32 order. The resulting bf16 difference is tiny, but sparse routing is a
+    binary keep/drop decision per block, so a borderline block can flip. Compare
+    outputs with OMNIXPU_H3_SLICED_QKV=0 before treating them as identical.
+
+    Returns None without consuming `x` if ineligible, so callers can fall back
+    seamlessly. Disable with OMNIXPU_H3_SLICED_QKV=0.
+    """
+    if not _use_h3_sliced_qkv():
+        return None
+
+    import torch
+    import comfy.model_management as mm
+    import comfy.model_prefetch
+    import comfy.ops
+    import comfy.quant_ops
+
+    if torch.is_grad_enabled() or mm.in_training:
+        return None
+
+    x_peek = x[0] if isinstance(x, list) and len(x) == 1 else x
+    if not isinstance(x_peek, torch.Tensor):
+        return None
+    if (
+        x_peek.device.type != "xpu"
+        or x_peek.dtype != torch.bfloat16
+        or x_peek.ndim != 2
+        or x_peek.requires_grad
+    ):
+        return None
+
+    n, hidden = int(x_peek.shape[0]), int(x_peek.shape[1])
+    if n < _h3_sliced_qkv_min_tokens() or ((n + 63) // 64) > 65535:
+        return None
+
+    heads = getattr(attn, "heads", 0)
+    head_dim = getattr(attn, "head_dim", 0)
+    if head_dim != 128 or heads <= 0:
+        return None
+    inner = heads * head_dim
+
+    if not sparse:
+        if not _use_dense_v2():
+            if "skip_dense_v2" not in _sliced_qkv_logged:
+                _sliced_qkv_logged.add("skip_dense_v2")
+                _log.info(
+                    "[OmniXPU] H3 sliced QKV attention (dense) skipped: OMNIXPU_DENSE_V2 disabled"
+                )
+            return None
+        backend = _dense_attention_backend()
+        if backend != "esimd":
+            if "skip_dense_backend" not in _sliced_qkv_logged:
+                _sliced_qkv_logged.add("skip_dense_backend")
+                _log.info(
+                    "[OmniXPU] H3 sliced QKV attention (dense) skipped: attention backend=%s "
+                    "(requires OMNI_ATTN_BACKEND=esimd)",
+                    backend,
+                )
+            return None
+
+    qkv_proj = getattr(attn, "qkv_proj", None)
+    if qkv_proj is None:
+        return None
+    if (
+        getattr(qkv_proj, "_full_precision_mm", False)
+        or getattr(qkv_proj, "comfy_force_cast_weights", False)
+        or len(getattr(qkv_proj, "weight_function", ())) != 0
+        or len(getattr(qkv_proj, "bias_function", ())) != 0
+        or getattr(qkv_proj, "pre_quant_scale", None) is not None
+        or getattr(qkv_proj, "quant_format", None) != "int8_tensorwise"
+        or getattr(qkv_proj, "layout_type", None) != "TensorWiseINT8Layout"
+        or not isinstance(getattr(qkv_proj, "weight", None), comfy.quant_ops.QuantizedTensor)
+    ):
+        return None
+
+    ns = _load_xpu_sol()
+    if ns is None or not _xpu_sol_is_v2:
+        return None
+
+    try:
+        from omni_xpu_kernel import int8 as oi8
+    except ImportError:
+        return None
+    if not (hasattr(oi8, "int8_linear_prequantized") and hasattr(oi8, "quantize_int8_rowwise")):
+        return None
+
+    device = x_peek.device
+    dtype = x_peek.dtype
+    scale_f = float(head_dim) ** -0.5
+    head_chunk = _sol_head_chunk(n, sliced=True)
+    group_heads = min(heads, _h3_sliced_qkv_group_heads())
+    rot = rope_freqs.shape[-3] * 2 if rope_freqs is not None else 0
+    if sparse:
+        params = (
+            float(tau),
+            float(topk_ratio),
+            scale_f,
+            int(sink_blocks[0]),
+            int(sink_blocks[1]),
+            int(sink_q[0]),
+            int(sink_q[1]),
+        )
+    else:
+        params = (0.0, 1.0, scale_f, 0, 0, 0, 0)
+
+    del x_peek
+    comfy.ops.run_every_op()
+
+    with comfy.model_prefetch.pause_malloc_graph():
+        with comfy.ops.CastBiasWeightContext(
+            qkv_proj,
+            input=None,
+            dtype=dtype,
+            device=device,
+            bias_dtype=dtype,
+            offloadable=True,
+            compute_dtype=dtype,
+            want_requant=True,
+        ) as (weight, bias):
+            if (
+                not isinstance(weight, comfy.quant_ops.QuantizedTensor)
+                or getattr(weight, "_layout_cls", None) != "TensorWiseINT8Layout"
+                or getattr(weight._params, "transposed", False)
+            ):
+                return None
+            qdata = getattr(weight, "_qdata", None)
+            w_scale = getattr(weight._params, "scale", None)
+            if (
+                not isinstance(qdata, torch.Tensor)
+                or not isinstance(w_scale, torch.Tensor)
+                or qdata.dtype != torch.int8
+                or qdata.ndim != 2
+                or tuple(qdata.shape) != (inner * 3, hidden)
+                or qdata.device != device
+                or (w_scale.ndim >= 1 and w_scale.shape[0] not in (1, inner * 3))
+                or (bias is not None and (bias.ndim != 1 or bias.shape[0] != inner * 3))
+            ):
+                return None
+            convrot = bool(getattr(weight._params, "convrot", False))
+            gs = int(getattr(weight._params, "convrot_groupsize", 256))
+            if convrot and hidden % gs != 0:
+                return None
+
+            # Committed to sliced path: consume list input now so BF16 h can be freed immediately.
+            x_t = x.pop() if isinstance(x, list) else x
+            x = None
+            if not x_t.is_contiguous():
+                x_t = x_t.contiguous()
+
+            if convrot:
+                if _can_use_fused_convrot(oi8, x_t, convrot, gs):
+                    try:
+                        x_int8, x_scale = oi8.quantize_int8_convrot_fused(x_t, gs)
+                    except RuntimeError:
+                        rotated = oi8.rotate_convrot(x_t, gs)
+                        del x_t
+                        x_int8, x_scale = oi8.quantize_int8_rowwise(rotated)
+                        del rotated
+                    else:
+                        del x_t
+                else:
+                    rotated = oi8.rotate_convrot(x_t, gs)
+                    del x_t
+                    x_int8, x_scale = oi8.quantize_int8_rowwise(rotated)
+                    del rotated
+            else:
+                x_int8, x_scale = oi8.quantize_int8_rowwise(x_t)
+                del x_t
+
+            qw = mm.cast_to(attn.q_norm.weight, device=device) if rope_freqs is not None else None
+            kw = mm.cast_to(attn.k_norm.weight, device=device) if rope_freqs is not None else None
+
+            out = torch.empty((1, n, heads, head_dim), dtype=dtype, device=device)
+
+            for start in range(0, heads, group_heads):
+                stop = min(start + group_heads, heads)
+                gh = stop - start
+                d0, d1 = start * head_dim, stop * head_dim
+
+                q_g = oi8.int8_linear_prequantized(
+                    x_int8,
+                    x_scale,
+                    qdata[d0:d1],
+                    _slice_row_scale(w_scale, d0, d1),
+                    _slice_row_bias(bias, d0, d1),
+                    out_dtype=dtype,
+                ).view(1, n, gh, head_dim)
+                k_g = oi8.int8_linear_prequantized(
+                    x_int8,
+                    x_scale,
+                    qdata[inner + d0 : inner + d1],
+                    _slice_row_scale(w_scale, inner + d0, inner + d1),
+                    _slice_row_bias(bias, inner + d0, inner + d1),
+                    out_dtype=dtype,
+                ).view(1, n, gh, head_dim)
+                v_g = oi8.int8_linear_prequantized(
+                    x_int8,
+                    x_scale,
+                    qdata[2 * inner + d0 : 2 * inner + d1],
+                    _slice_row_scale(w_scale, 2 * inner + d0, 2 * inner + d1),
+                    _slice_row_bias(bias, 2 * inner + d0, 2 * inner + d1),
+                    out_dtype=dtype,
+                ).view(1, n, gh, head_dim)
+
+                if stop == heads:
+                    del x_int8, x_scale
+
+                if rope_freqs is not None:
+                    comfy.quant_ops.ck.rms_rope_split_half_(
+                        q_g,
+                        k_g,
+                        rope_freqs,
+                        qw,
+                        kw,
+                        epsilon=attn.q_norm.eps,
+                        rot_dim=rot,
+                    )
+                else:
+                    q_g = attn.q_norm(q_g)
+                    k_g = attn.k_norm(k_g)
+
+                ns.forward_sol_bf16_into(
+                    q_g, k_g, v_g, out[:, :, start:stop], *params, head_chunk
+                )
+                del q_g, k_g, v_g
+
+        route_tag = "sparse" if sparse else "dense"
+        if route_tag not in _sliced_qkv_logged:
+            _sliced_qkv_logged.add(route_tag)
+            _log.info(
+                "[OmniXPU] H3 sliced QKV attention (%s): heads=%d group=%d seq=%d hc=%d",
+                route_tag,
+                heads,
+                group_heads,
+                n,
+                head_chunk,
+            )
+
+    out = out.view(n, inner)
+    return attn.out_proj(out)
+
+
+def xpu_h3_attention(attn, x, rope_freqs, tau, topk_ratio,
+                     sink_blocks=(0, 0), sink_q=(0, 0)):
+    """H3 block attention on XPU: project Q/K/V in bf16, route, sparse-run.
+
+    Mirrors h3_sparse_attention's contract (returns out_proj(h)), but keeps
+    Q/K/V in bf16 instead of streaming them into INT8 carriers. Note: the DG2
+    v2 kernel has no token_aug/extra_tokens parameter (unlike CUDA sol_attn).
+
+    sink_blocks: key blocks (conditioning rows) every query attends exactly.
+    sink_q:      query blocks that attend EVERYTHING exactly.
+    Both are mandatory for a Ref2VA model -- the reference rows are the
+    conditioning, so routing them away makes the output drift and blur.
+    """
+    sliced = xpu_h3_sliced_qkv_attention(
+        attn,
+        x,
+        rope_freqs,
+        sparse=True,
+        tau=tau,
+        topk_ratio=topk_ratio,
+        sink_blocks=sink_blocks,
+        sink_q=sink_q,
+    )
+    if sliced is not None:
+        return sliced
+    import torch
+    import comfy.model_management
+    ns = _load_xpu_sol()
+    if ns is None:
+        return None
+    if isinstance(x, list):
+        # Mirror comfyui-kjnodes' low-VRAM contract: pop h so it can be freed
+        # immediately after qkv_proj, saving ~1.1-1.6 GiB peak VRAM during attention.
+        x = x.pop()
+    heads, head_dim = attn.heads, attn.head_dim
+    n = x.shape[0]
+    device = x.device
+    # Upstream wraps the whole producer in pause_malloc_graph(). This path
+    # allocates large temporaries (score matrix, routes, packed buffers) that
+    # depend on the routing outcome, so they must not be recorded into the
+    # malloc graph -- a replay would point them at stale VA ranges.
+    with comfy.model_prefetch.pause_malloc_graph():
+        qkv = attn.qkv_proj(x)
+        del x
+        q, k, v = qkv.split(heads * head_dim, dim=-1)
+        qw = comfy.model_management.cast_to(attn.q_norm.weight, device=device)
+        kw = comfy.model_management.cast_to(attn.k_norm.weight, device=device)
+        # the fused RMSNorm+RoPE bridge the dense path uses
+        q = q.view(1, n, heads, head_dim)
+        k = k.view(1, n, heads, head_dim)
+        comfy.quant_ops.ck.rms_rope_split_half_(
+            q, k, rope_freqs, qw, kw, epsilon=attn.q_norm.eps,
+            rot_dim=rope_freqs.shape[-3] * 2)
+        v = v.view(1, n, heads, head_dim)
+        params = (float(tau), float(topk_ratio), float(head_dim) ** -0.5,
+                  int(sink_blocks[0]), int(sink_blocks[1]),
+                  int(sink_q[0]), int(sink_q[1]))
+        if _xpu_sol_is_v2:
+            head_chunk = _sol_head_chunk(n, sliced=False)
+            out = q.new_empty((1, n, heads, head_dim))
+            if heads <= _H3_SPARSE_HEADS_PER_CALL:
+                qv = q if _is_strided_128_aligned(q) else q.contiguous()
+                kv = k if _is_strided_128_aligned(k) else k.contiguous()
+                vv = v if _is_strided_128_aligned(v) else v.contiguous()
+                ns.forward_sol_bf16_into(qv, kv, vv, out, *params, head_chunk)
+            else:
+                # v2 原生支持任意 128 对齐 stride，直接零拷贝读写分头视图，省去 .contiguous()/.copy_() 拷贝与峰值显存。
+                for start in range(0, heads, _H3_SPARSE_HEADS_PER_CALL):
+                    stop = min(start + _H3_SPARSE_HEADS_PER_CALL, heads)
+                    qs = q[:, :, start:stop]
+                    ks = k[:, :, start:stop]
+                    vs = v[:, :, start:stop]
+                    os_ = out[:, :, start:stop]
+                    if not _is_strided_128_aligned(qs):
+                        qs = qs.contiguous()
+                    if not _is_strided_128_aligned(ks):
+                        ks = ks.contiguous()
+                    if not _is_strided_128_aligned(vs):
+                        vs = vs.contiguous()
+                    ns.forward_sol_bf16_into(qs, ks, vs, os_, *params, head_chunk)
+        elif heads <= _H3_SPARSE_HEADS_PER_CALL:
+            out = ns.forward_sol_bf16(q.contiguous(), k.contiguous(),
+                                      v.contiguous(), *params)
+        else:
+            # 先切头再转连续布局，避免同时持有全部头的 Q/K/V 副本。
+            out = q.new_empty((1, n, heads, head_dim))
+            for start in range(0, heads, _H3_SPARSE_HEADS_PER_CALL):
+                stop = min(start + _H3_SPARSE_HEADS_PER_CALL, heads)
+                out[:, :, start:stop].copy_(ns.forward_sol_bf16(
+                    q[:, :, start:stop].contiguous(), k[:, :, start:stop].contiguous(),
+                    v[:, :, start:stop].contiguous(), *params))
+        del q, k, v, qkv
+    out = out.view(n, heads * head_dim)
+    return attn.out_proj(out)
+
+__all__ = [
+    "apply",
+    "xpu_sol_available",
+    "xpu_h3_attention",
+    "xpu_h3_sliced_qkv_attention",
+    "load_xpu_dense_v2",
+    "_is_strided_128_aligned",
+    "_sol_head_chunk",
+    "_use_h3_sliced_qkv",
+]
