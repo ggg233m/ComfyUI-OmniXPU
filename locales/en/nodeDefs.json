@@ -1,0 +1,84 @@
+{
+  "BlockSparseAttention": {
+    "display_name": "Model Sparse Attention",
+    "description": "Applies block-sparse attention to eligible model attention layers, reducing compute for long sequences. The speed gain grows with sequence length since short sequences are usually faster dense. Outside the start/end_percent, dense_blocks and under min_tokens, the model uses the dense model attention backend. Use the node Model Attention Backend to select that fallback.",
+    "inputs": {
+      "model": {
+        "name": "model",
+        "tooltip": "The model to patch."
+      },
+      "selection": {
+        "name": "selection",
+        "tooltip": "Method used to choose key blocks for full token-level attention. sol-attn: Sparsifying Online Attention uses a training-free adaptive threshold for each attention head and query block. sla: Sparse-Linear Attention keeps a fixed percentage of the highest-scoring key blocks; use only with model weights trained for this pattern."
+      },
+      "start_percent": {
+        "name": "start_percent",
+        "tooltip": "Percentage point when sparse attention begins. Before this point, attention stays dense."
+      },
+      "end_percent": {
+        "name": "end_percent",
+        "tooltip": "Percentage point when sparse attention ends. After this point, attention returns to dense."
+      },
+      "dense_blocks": {
+        "name": "dense_blocks",
+        "tooltip": "Transformer blocks that always run dense, e.g. '0, 1, 47-49' or '0-2, -1' (negative indices count from the end)."
+      },
+      "min_tokens": {
+        "name": "min_tokens",
+        "tooltip": "Sequences shorter than this stay dense."
+      },
+      "extra_tokens": {
+        "name": "extra_tokens",
+        "tooltip": "Extra top-scoring tokens each query block attends beyond its selected blocks. Closer to dense for more attention time; 256 recommended, 0 disables."
+      },
+      "sink_conditioning": {
+        "name": "sink_conditioning",
+        "tooltip": "MiniMax-H3 only. exact_kv: every query attends the packed text, conditioning and reference rows exactly (~3% of the sequence for a single reference image; much more once a reference video fills the ref slots). exact_kv_and_rows: additionally runs the target-audio query rows dense, which keeps generated audio intact. exact_kv_precise: same as exact_kv_and_rows but the exact-KV window stops at the first reference segment, so reference rows participate in sparse selection instead of being forced exact. Use it when a reference video occupies the ref slots; tau then actually changes the keep rate, at the cost of attending reference rows approximately. off: no conditioning rows are pinned exact."
+      },
+      "verbose": {
+        "name": "verbose",
+        "tooltip": "Logs whether each attention shape used sparse attention or why it stayed dense."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "model",
+        "tooltip": "The model with block-sparse attention applied."
+      }
+    }
+  },
+  "OmniXPUStatus": {
+    "display_name": "OmniXPU Status",
+    "description": "Reports OmniXPU runtime status: GPU info, loaded adapters, kernel versions and VRAM accounting.",
+    "outputs": {
+      "0": {
+        "name": "status",
+        "tooltip": "Human-readable status report."
+      }
+    }
+  },
+  "OmniXPUClearSDPCache": {
+    "display_name": "OmniXPU Clear SDP Cache",
+    "description": "Releases the OmniXPU SDP sidecar's packed Q/K/V cache. ComfyUI's unload_all_models and torch.xpu.empty_cache cannot see these USM buffers; place this node at the end of a workflow to free them between runs.",
+    "inputs": {
+      "clear_sdp_cache": {
+        "name": "clear_sdp_cache",
+        "tooltip": "Free the SDP sidecar's packed Q/K/V buffers."
+      },
+      "empty_cache": {
+        "name": "empty_cache",
+        "tooltip": "Also call torch.xpu.empty_cache() to release the XPU allocator cache."
+      },
+      "any_input": {
+        "name": "any_input",
+        "tooltip": "Optional pass-through input so this node can sit at the end of a workflow."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "status",
+        "tooltip": "Which cleanup actions ran."
+      }
+    }
+  }
+}

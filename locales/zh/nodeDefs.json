@@ -1,0 +1,84 @@
+{
+  "BlockSparseAttention": {
+    "display_name": "模型稀疏注意力",
+    "description": "对符合条件的模型注意力层应用块稀疏注意力，减少长序列的计算量。序列越长，速度提升越明显，因为短序列通常使用稠密注意力更快。在 start/end_percent 范围外、dense_blocks 以及低于 min_tokens 时，模型会使用稠密模型注意力后端。请使用「模型注意力后端」节点选择该回退后端。",
+    "inputs": {
+      "model": {
+        "name": "model",
+        "tooltip": "要修补的模型。"
+      },
+      "selection": {
+        "name": "selection",
+        "tooltip": "用于选择进行完整词元级注意力的键块的方法。sol-attn：稀疏化在线注意力，对每个注意力头和查询块使用免训练的自适应阈值。sla：稀疏线性注意力，保留得分最高的键块中的固定百分比；仅可用于针对该模式训练的模型权重。"
+      },
+      "start_percent": {
+        "name": "start_percent",
+        "tooltip": "稀疏注意力开始的百分比位置。在此位置之前，注意力保持稠密。"
+      },
+      "end_percent": {
+        "name": "end_percent",
+        "tooltip": "稀疏注意力结束的百分比位置。在此位置之后，注意力恢复为稠密。"
+      },
+      "dense_blocks": {
+        "name": "dense_blocks",
+        "tooltip": "始终以稠密方式运行的 Transformer 块，例如「0, 1, 47-49」或「0-2, -1」（负数从末尾计数）。"
+      },
+      "min_tokens": {
+        "name": "min_tokens",
+        "tooltip": "短于此长度的序列保持使用稠密注意力。"
+      },
+      "extra_tokens": {
+        "name": "extra_tokens",
+        "tooltip": "除所选块外，每个查询块额外关注的高分 token。数值越高越接近稠密注意力，注意力耗时也越多；建议使用 256，设为 0 可禁用。"
+      },
+      "sink_conditioning": {
+        "name": "sink_conditioning",
+        "tooltip": "仅适用于 MiniMax-H3。exact_kv：每个查询都会精确关注打包的文本、条件与参考行（约占 3% 成本；当参考视频填满 ref 槽位时会高得多）。exact_kv_and_rows：此外会以稠密方式运行目标音频查询行，保持生成的音频完整。exact_kv_precise：与 exact_kv_and_rows 相同，但精确 KV 窗口在第一个参考段处截止，因此参考行会参与稀疏选择而非被强制精确；当参考视频占据 ref 槽位时使用此项，此时 tau 才会真正改变保留率，代价是对参考行的关注变为近似。off：不固定任何条件行。"
+      },
+      "verbose": {
+        "name": "verbose",
+        "tooltip": "记录每种注意力形状是否使用了稀疏注意力，或其保持稠密的原因。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "model",
+        "tooltip": "已应用块稀疏注意力的模型。"
+      }
+    }
+  },
+  "OmniXPUStatus": {
+    "display_name": "OmniXPU 状态",
+    "description": "输出 OmniXPU 运行时状态：GPU 信息、已加载的适配器、内核版本与显存统计。",
+    "outputs": {
+      "0": {
+        "name": "status",
+        "tooltip": "人类可读的状态报告。"
+      }
+    }
+  },
+  "OmniXPUClearSDPCache": {
+    "display_name": "OmniXPU 清理 SDP 缓存",
+    "description": "释放 OmniXPU SDP sidecar 打包的 Q/K/V 缓存。ComfyUI 的 unload_all_models 与 torch.xpu.empty_cache 看不到这些 USM 缓冲区，请在工作流末尾放置本节点，以便在两次运行之间释放它们。",
+    "inputs": {
+      "clear_sdp_cache": {
+        "name": "clear_sdp_cache",
+        "tooltip": "释放 SDP sidecar 缓存的打包 Q/K/V 缓冲区。"
+      },
+      "empty_cache": {
+        "name": "empty_cache",
+        "tooltip": "同时调用 torch.xpu.empty_cache() 释放 XPU 分配器缓存。"
+      },
+      "any_input": {
+        "name": "any_input",
+        "tooltip": "可选的直通输入，用于把本节点串在工作流末尾。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "status",
+        "tooltip": "执行了哪些清理动作。"
+      }
+    }
+  }
+}
