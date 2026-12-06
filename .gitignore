@@ -1,1 +1,21 @@
 __pycache__/
+
+# Editor / OS noise
+*.swp
+*.tmp
+Thumbs.db
+desktop.ini
+
+# Local backups made while editing (keep them outside the repo)
+*.bak
+*.bak_*
+*.orig
+*.rej
+*.old
+
+# sol_attn_dg2 build products: the sources are tracked, the binaries are
+# rebuilt per machine with sol_attn_dg2/build_v2.bat
+sol_attn_dg2/*.pyd
+sol_attn_dg2/*.lib
+sol_attn_dg2/*.exp
+sol_attn_dg2/*.obj

@@ -327,6 +327,77 @@ connections, trained SLA/VSA recipes, fallback diagnostics and migration from
 the deprecated **Patch Sol-Attn** custom node. The old experimental environment
 gate is not needed; `OMNIXPU_SPARSE_ATTENTION` controls this adapter.
 
+
+### Sink range for reference-heavy H3 workflows
+
+`SparseAttnPatch.sinks()` pins every packed row before the target `video`
+segment as an exact-KV sink. That is sized for text plus a single reference image
+plus audio (roughly 3% of the sequence). MiniMax-H3 packs reference **videos**
+into the same `ref_img` region, so a 227-frame reference video alone occupies
+34,170 tokens - 534 blocks, 29% of a 118,576-token pass and 42% of an
+81,724-token pass. With that much of the sequence forced exact, `tau` barely
+moves: raising it from 1.0 to 2.0 changed the keep rate only from 59.5% to 59.0%
+on an 81,724-token pass.
+
+`sink_conditioning` therefore offers four modes. The default is unchanged from
+upstream, so existing workflows behave exactly as before:
+
+| mode | exact-KV window | audio query rows | notes |
+|---|---|---|---|
+| `exact_kv_and_rows` (default) | everything before `video` | dense | upstream behaviour |
+| `exact_kv` | everything before `video` | sparse | slightly cheaper, audio unprotected |
+| `exact_kv_precise` | stops at the first reference segment | dense | reference rows go sparse |
+| `off` | none | sparse | no conditioning rows pinned |
+
+`exact_kv_precise` is the one that unlocks `tau`. Measured on a 227-frame
+reference video:
+
+| | `exact_kv_and_rows` | `exact_kv_precise` |
+|---|---:|---:|
+| sink coverage, pass 1 (81,724 tok) | 58.3% | 15.5% |
+| sink coverage, pass 2 (118,576 tok) | 43.1% | 12.3% |
+| sparse attention block, pass 2 | 6903 ms | **3788 ms** (-45%) |
+| full pass 2 wall clock | 1885 s | 1434 s |
+
+### What `exact_kv_precise` costs
+
+It is not free. Dropping the reference rows out of the exact-KV window changes
+the attention output. Measured on a real 118,576-token pass 2, single block,
+`exact_kv_and_rows` versus `exact_kv_precise`:
+
+```
+cosine similarity   = 0.999088
+relative L2 error   = 4.27%
+max |difference|    = 13.0
+mean |difference|   = 0.0158
+output norm         = 48087.5 vs 48109.0  (0.045% apart)
+```
+
+For scale, sparse attention already differs from dense by `cos = 0.99851`
+(5.03% relative L2) on the same block. So the extra error is the same order as
+the approximation the sparse path already makes - but it is a real change, not
+a no-op.
+
+Two practical consequences:
+
+- **Reference fidelity.** The 534 reference-video blocks now feed the target
+  rows through sparse selection instead of exact attention. Statistics stay
+  close, but long-range consistency across a chained clip is not something a
+  per-block cosine can prove. Render a clip you care about and watch the join
+  before adopting this mode.
+- **Audio.** The audio query rows stay dense in both modes, so generated audio
+  keeps its exact protection. Only the reference rows feeding it become sparse.
+
+### Choosing
+
+Leave `sink_conditioning` at `exact_kv_and_rows` unless a reference video fills
+the `ref_img` slots and you want the sparse path to actually take effect. In that
+case `exact_kv_precise` roughly halves sparse attention time; verify the join
+quality on one clip first.
+
+This is a node parameter, not an environment variable, so it is visible in the
+UI and travels with the workflow.
+
 ## Native compiled inference
 
 Upstream `TorchCompileModel` clones the diffusion model with
