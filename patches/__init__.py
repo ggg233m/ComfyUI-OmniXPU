@@ -107,8 +107,8 @@ COMPONENTS = (
         "adapters/int4_gemm.py",
     ),
     Component(
-        "dynamic_vram_boundary_trim",
-        "dynamic_vram_boundary_trim",
+        "dynamic_vram_adapter",
+        "dynamic_vram",
         "adapter",
         "ComfyUI-OmniXPU",
         "adapters/dynamic_vram.py",

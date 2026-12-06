@@ -55,10 +55,8 @@ class Config:
             master
             and os.environ.get("OMNIXPU_LARGE_VIDEO_PREPROCESS", "1") != "0"
         )
-        self.dynamic_vram_boundary_trim = (
-            master
-            and os.environ.get("OMNIXPU_DYNAMIC_VRAM_BOUNDARY_TRIM", "1") != "0"
-        )
+        # 边界回收开关由适配器内部处理，显存统计只跟随总开关。
+        self.dynamic_vram = master
         self.int8_direct_cast = (
             master and os.environ.get("OMNIXPU_INT8_DIRECT_CAST", "0") != "0"
         )
