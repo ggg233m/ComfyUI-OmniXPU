@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import sys
 from contextlib import nullcontext
 
@@ -232,10 +233,28 @@ def apply():
     if missing:
         return False, "missing ComfyUI hooks: " + ", ".join(missing)
 
+    # Two independent concerns live in this adapter:
+    #   1. get_free_memory() accounting -- ComfyUI's XPU branch computes
+    #      ``total - torch_reserved``, which misses every allocation made
+    #      outside the Torch allocator (aimdo VBAR pages, ESIMD sidecar USM).
+    #      On a 16 GB card that over-reports free VRAM by ~8 GB, so the
+    #      scheduler happily plans work that cannot fit.
+    #   2. boundary trim -- reclaims DynamicVRAM residency at model
+    #      boundaries. It deadlocks on VAE load, so it can be disabled.
+    # Keep (1) always on; let (2) be switchable.
+    patched_memory = False
     if hasattr(torch.xpu, "mem_get_info"):
         _patch_free_memory(comfy.model_management, torch)
-    _patch_model_loader(comfy.model_management)
-    return True, "Windows XPU physical-memory budget and DynamicVRAM boundary reclaim enabled"
+        patched_memory = True
+    if os.environ.get("OMNIXPU_DYNAMIC_VRAM_BOUNDARY_TRIM", "1") != "0":
+        _patch_model_loader(comfy.model_management)
+        trim = "boundary reclaim enabled"
+    else:
+        trim = "boundary reclaim disabled"
+    return True, (
+        ("Windows XPU physical-memory budget" if patched_memory else "no mem_get_info")
+        + "; " + trim
+    )
 
 
 __all__ = ["apply"]

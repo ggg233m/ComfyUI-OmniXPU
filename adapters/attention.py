@@ -49,6 +49,71 @@ _backend = os.environ.get("OMNI_ATTN_BACKEND", _default_backend).lower()
 _backend_name = _backend  # for logging
 _backend_sdp = None  # callable(q_blhd, k_blhd, v_blhd) -> out_blhd
 _torch_sdpa_count = 0
+_dg2_v2_dense_failed = False
+
+
+def _prepare_dg2_v2_dense(
+    q,
+    k,
+    v,
+    b,
+    heads,
+    dim_head,
+    q_len,
+    kv_len,
+    skip_reshape,
+):
+    """Return zero-copy 128-aligned [B, L, H, 128] views for DG2 v2 dense bf16."""
+    if (
+        dim_head != 128
+        or q_len != kv_len
+        or q_len <= 0
+        or ((q_len + 63) // 64) > 65535
+        or q.dtype != torch.bfloat16
+        or k.dtype != torch.bfloat16
+        or v.dtype != torch.bfloat16
+        or q.device.type != "xpu"
+        or k.device != q.device
+        or v.device != q.device
+        or q.shape != k.shape
+        or q.shape != v.shape
+    ):
+        return None
+    if skip_reshape:
+        q_bthd = q.permute(0, 2, 1, 3)
+        k_bthd = k.permute(0, 2, 1, 3)
+        v_bthd = v.permute(0, 2, 1, 3)
+    else:
+        try:
+            q_bthd = q.view(b, q_len, heads, dim_head)
+            k_bthd = k.view(b, kv_len, heads, dim_head)
+            v_bthd = v.view(b, kv_len, heads, dim_head)
+        except RuntimeError:
+            return None
+    for t in (q_bthd, k_bthd, v_bthd):
+        if not (
+            t.dim() == 4
+            and t.stride(3) == 1
+            and t.stride(1) % 128 == 0
+            and t.stride(2) % 128 == 0
+            and (b == 1 or t.stride(0) % 128 == 0)
+        ):
+            return None
+    return q_bthd, k_bthd, v_bthd
+
+
+def _get_dg2_v2_dense_op():
+    if _dg2_v2_dense_failed:
+        return None
+    try:
+        from .sparse_attention import load_xpu_dense_v2, _sol_head_chunk
+
+        op = load_xpu_dense_v2()
+        if op is not None:
+            return op, _sol_head_chunk
+    except Exception:
+        return None
+    return None
 
 
 def _record_attention_route(route):
@@ -722,7 +787,7 @@ def apply():
     ):
         global _cute_call_count, _esimd_call_count
         global _attention_fallback_count, _torch_sdpa_count
-        global _attention_experimental_warning_emitted
+        global _attention_experimental_warning_emitted, _dg2_v2_dense_failed
 
         log_debug_event(
             "dispatch",
@@ -859,6 +924,8 @@ def apply():
             reasons.append(f"dtype={q.dtype}")
         if kwargs.get("enable_gqa", False):
             reasons.append("enable_gqa")
+        if kwargs.get("is_causal", False):
+            reasons.append("is_causal")
         if "scale" in kwargs:
             reasons.append("custom_scale")
         # A770 measured (bf16+fp16, D128, H=8..56, 12-15 wall medians):
@@ -1260,6 +1327,61 @@ def apply():
                 seq,
                 q.dtype,
             )
+
+        # DG2 zero-copy v2 dense (bf16 D=128 self-attention):
+        # Eliminates 3x full-tensor .contiguous() copies (saves ~5.35 GB peak VRAM
+        # on H3 T=81724 H=56) and runs ~1.07-1.08x faster than stock runSdpV4 with
+        # zero persistent USM sidecar cache. Disable with OMNIXPU_DENSE_V2=0.
+        v2_dense_entry = (
+            _get_dg2_v2_dense_op()
+            if (selected_backend == "esimd" and target == "dg2")
+            else None
+        )
+        v2_dense_views = (
+            _prepare_dg2_v2_dense(
+                q, k, v, b, heads, dim_head, q_len, kv_len, skip_reshape
+            )
+            if v2_dense_entry is not None
+            else None
+        )
+        if v2_dense_views is not None:
+            v2_dense_op, head_chunk_fn = v2_dense_entry
+            q_bthd, k_bthd, v_bthd = v2_dense_views
+            hc = head_chunk_fn(q_len)
+            try:
+                out = v2_dense_op(
+                    q_bthd, k_bthd, v_bthd, float(dim_head) ** -0.5, hc
+                )
+                route_call_count = _record_attention_route("dg2_v2_dense_bf16")
+                if 0 < route_call_count <= 3:
+                    log.info(
+                        "[OmniXPU] attention DG2_V2_DENSE #%d: heads=%d seq=%d hc=%d dtype=%s",
+                        route_call_count,
+                        heads,
+                        q_len,
+                        hc,
+                        q.dtype,
+                    )
+                log_debug_event(
+                    "kernel",
+                    "attention",
+                    {"q": q_bthd, "k": k_bthd, "v": v_bthd},
+                    details={"backend": selected_backend, "route": "dg2_v2_dense_bf16"},
+                )
+                if skip_output_reshape:
+                    return out.permute(0, 2, 1, 3)
+                return out.reshape(b, -1, heads * dim_head)
+            except Exception as error:
+                if is_fatal_accelerator_error(error):
+                    raise
+                _dg2_v2_dense_failed = True
+                log.warning(
+                    "[OmniXPU] DG2 v2 dense failed (heads=%d seq=%d); "
+                    "falling back to stock ESIMD sdp. Error: %s",
+                    heads,
+                    q_len,
+                    error,
+                )
 
         # DG2 ESIMD BHLD-direct: for torch-contiguous [B, H, L, D] inputs the
         # sidecar reads BHLD natively and writes [B, L, H, D], skipping the
