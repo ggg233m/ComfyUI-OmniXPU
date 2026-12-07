@@ -61,7 +61,7 @@ Then apply the core patches (`patches/`), see §4.
 
 ## 4. Core patches
 
-Five changes to ComfyUI itself. They are **not** injectable: they sit inside
+Six changes to ComfyUI itself. They are **not** injectable: they sit inside
 functions ComfyUI calls directly, and wrapping them from a custom node would
 either copy hundreds of lines or break on the next upstream change.
 
@@ -72,6 +72,7 @@ either copy hundreds of lines or break on the next upstream change.
 | ⑤ | `comfy/model_management.py` | TE residency cap | env, off by default |
 | ⑥ | `comfy/sd.py` | H3 fixed VRAM budget | env, off by default |
 | ⑦ | `comfy/sd1_clip.py` | TE compute dtype | env, off by default |
+| ⑧ | `comfy/ldm/minimax/model.py` | H3 prefetch `after_block` hook | always on |
 
 > **The SDPA query-chunking fix is not in this list.** It lives in
 > `ComfyUI-OmniXPU/adapters/attention.py` and is injected at startup, because
@@ -85,7 +86,7 @@ ComfyUI v0.47.0 (237920dcc) + patches/  →  verified working
 ```
 
 The patches were generated against **v0.47.0** and contain only additions -
-no upstream code is removed. Total diff: **+79 / -11 lines** across five files.
+no upstream code is removed. Total diff: **+82 / -11 lines** across six files.
 
 Applying them to a **newer** ComfyUI may fail on context; each patch is small
 enough to port by hand. Applying them to **v0.44.2** will fail on all five,
@@ -98,6 +99,7 @@ because upstream rewrote the surrounding code between those releases.
 | ⑤ | 2.2 KB | +25 -0 | the `COMFY_TE_VRAM_CAP_GB` block and the `h3_fixed_vram` clamp in `load_models_gpu` |
 | ⑥ | 1.8 KB | +13 -2 | the `h3_fixed_vram` block in `load_diffusion_model_state_dict` |
 | ⑦ | 2.8 KB | +13 -3 | the `COMFY_TE_COMPUTE_DTYPE` constant and the three `out_dtype` call sites |
+| ⑧ | 1.2 KB | +3 -0 | the `after_block` lookup and its per-block call in `_run_blocks` |
 
 ### Applying
 
@@ -128,8 +130,9 @@ ComfyUI itself. This is what changes if you install only the plugins.
 | ⑤ `COMFY_TE_VRAM_CAP_GB` | Cap the resident part of a text encoder | **A 14.6 GB GGUF encoder fills the card and OOMs during the first MLP** |
 | ⑥ `COMFY_H3_FIXED_VRAM_GIB` | Fixed weight budget for MiniMax-H3 | Long H3 sequences have no VRAM ceiling |
 | ⑦ `COMFY_TE_COMPUTE_DTYPE` | Text-encoder compute precision override | Encoder activations stay fp32, doubling the peak |
+| ⑧ H3 `after_block` hook | Gives OmniXPU a call point after each block computes | GPU prefetch never starts: `submitted=0` while `RAM read-ahead` still reports GBs |
 
-Only ⑤ and ⑥ are correctness issues; ②③⑦ are performance.
+Only ⑤ and ⑥ are correctness issues; ②③⑦⑧ are performance. ⑧ is subtle: without it the prefetch pipeline silently runs with zero GPU submissions.
 
 ### The one setting that matters without patches
 
@@ -195,7 +198,9 @@ On 24 GB or more you do not need any of these.
 | Variable | Default | Effect |
 |---|---|---|
 | `OMNIXPU_H3_SAMPLING_PREFETCH` | `1` (on) | Block lookahead prefetch |
-| `OMNIXPU_H3_LOOKAHEAD` | `0` (off) | Extra lookahead depth |
+| `OMNIXPU_H3_LOOKAHEAD` | `0` (off) | Enable the two-stream block prefetch (needs patch ⑧) |
+| `OMNIXPU_H3_ACTIVATION_HEADROOM_MIB` | `512` | VRAM to leave for the current block's activations; valid 128-512, lower prefetches harder |
+| `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` | Submit the next block after the current one is queued (needs patch ⑧) |
 | `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` (on) | Prefetch behind the current block |
 | `OMNIXPU_H3_EVENT_RELEASE` | `0` (off) | Release events eagerly |
 

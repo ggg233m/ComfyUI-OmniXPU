@@ -1,0 +1,21 @@
+diff --git a/comfy/ldm/minimax/model.py b/comfy/ldm/minimax/model.py
+index f2ab28114..0b475edde 100644
+--- a/comfy/ldm/minimax/model.py
++++ b/comfy/ldm/minimax/model.py
+@@ -654,6 +654,7 @@ class MiniMaxH3Model(nn.Module):
+         patches_replace = transformer_options.get("patches_replace", {})
+         blocks_replace = patches_replace.get("dit", {})
+         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
++        after_block = getattr(comfy.model_prefetch, "prefetch_queue_after_block", None)
+         for i, block in enumerate(self.blocks):
+             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+             transformer_options["block_index"] = i
+@@ -667,6 +668,8 @@ class MiniMaxH3Model(nn.Module):
+                     {"original_block": block_wrap})["img"]
+             else:
+                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
++            if after_block is not None:
++                after_block(prefetch_queue)
+         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+         return h
+ 
