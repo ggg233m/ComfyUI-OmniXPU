@@ -1,0 +1,58 @@
+diff --git a/comfy/ops.py b/comfy/ops.py
+index e385c8385..7f8e5c2a5 100644
+--- a/comfy/ops.py
++++ b/comfy/ops.py
+@@ -141,7 +141,7 @@ def vbar_above_watermark(s):
+ 
+ 
+ # FIXME: add n=1 cache hit fast path
+-def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False):
++def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False, *, transfer_stream=None):
+     offload_stream = None
+     cast_buffer = None
+     cast_buffer_offset = 0
+@@ -152,6 +152,9 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+         nonlocal offload_stream
+         nonlocal cast_buffer
+ 
++        if transfer_stream is not None:
++            offload_stream = transfer_stream
++            return
+         if offload_stream is None:
+             offload_stream = comfy.model_management.get_offload_stream(device)
+         if offload_stream is None or not check_largest or len(comfy_modules) != 1:
+@@ -180,7 +183,7 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+         cast_buffer_offset += buffer_size
+         return buffer
+ 
+-    group_faults = set()
++    group_faults = {}
+     dropped_groups = []
+     for s in comfy_modules:
+         group = s._combined_linear
+@@ -207,20 +210,23 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+                         "signature": signature,
+                         "resident": comfy_aimdo.model_vbar.vbar_signature_compare(signature, m._v_signature),
+                     }
+-                    group_faults.add(m)
++                    group_faults[m] = True
+                 if not all(m._prefetch["resident"] for m in group.linears):
+                     # Dropped after the loop: a member that already holds its group fault
+                     # must not fall into the uncombined branch and take a second pin.
+                     dropped_groups.append(group)
+                     for m in group.linears:
+                         m._prefetch["resident"] = False
+-            group_faults.remove(s)
++            group_faults.pop(s, None)
+         prefetch = s._prefetch
+         signature = prefetch["signature"]
+         resident = prefetch["resident"]
+         if return_faulted and (signature is None or not resident):
+             fully_faulted = False
+ 
++        # 独占传输流的调用者在提交失败时也会等待流并回收已取得的页。
++        if resident or transfer_stream is not None:
++            s._prefetch = prefetch
+         if resident:
+             continue
+ 

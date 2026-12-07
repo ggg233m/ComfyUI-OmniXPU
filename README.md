@@ -12,6 +12,13 @@ The runtime is deliberately split into three layers:
 
 No workflow or model-pipeline replacement is required.
 
+> **Installation, tuning and the ComfyUI-side patches live in
+> [`docs/INSTALL.md`](docs/INSTALL.md).** Five optimizations cannot be injected
+> from a custom node - they sit inside functions ComfyUI calls directly - so
+> that document ships them as patches against ComfyUI v0.47.0, along with the
+> environment variables needed to run a 14.6 GB GGUF text encoder on a 16 GB
+> card. The adapter warns at startup when any of them is missing.
+
 This repository is the standalone home of the custom node, extracted from
 [intel/llm-scaler](https://github.com/intel/llm-scaler)
 (`omni/ComfyUI-OmniXPU`), with A770/DG2-specific additions. The node is also

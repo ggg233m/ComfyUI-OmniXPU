@@ -1,0 +1,335 @@
+# ComfyUI on Intel Arc A770 — installation and tuning notes
+
+This is the distribution guide for the two custom nodes plus the ComfyUI core
+patches used on this machine. Everything here is measured on an Arc A770 (DG2,
+16 GB) running Windows with `torch 2.15.0+xpu`.
+
+---
+
+## 1. What is in this package
+
+| Component | Repository | What it does |
+|---|---|---|
+| **ComfyUI-OmniXPU** | `ggg233m/ComfyUI-OmniXPU` | XPU attention kernels, sparse attention, memory management |
+| **ComfyUI-GGUF-XPU** | `ggg233m/ComfyUI-GGUF-XPU` | GGUF quantization with native SYCL dequantization |
+| **Core patches** | `patches/*.patch` | Six small changes to ComfyUI itself (see §4) |
+
+Upstream lineage:
+
+```
+ComfyUI            ← Comfy-Org/ComfyUI
+ComfyUI-OmniXPU    ← Blackwood416/ComfyUI-OmniXPU
+ComfyUI-GGUF-XPU   ← xiangyuT/ComfyUI-GGUF-XPU
+```
+
+---
+
+## 2. Requirements
+
+| Item | Version | Notes |
+|---|---|---|
+| ComfyUI | v0.47.0 | Core patches were generated against v0.47.0 (237920dcc) |
+| Python | 3.13 | Bundled portable build works |
+| torch | 2.15.0+xpu | Intel's XPU wheel; the CUDA wheel will not load these kernels |
+| comfy-kitchen | >= 0.2.40 | OmniXPU grafts its XPU backend onto this |
+| comfy-aimdo | >= 0.6.0 | Provides VBAR / DynamicVRAM |
+| oneAPI compiler | 2026.0 | **Only needed to rebuild the .pyd files.** Prebuilt binaries ship in both repos. |
+
+Both plugins degrade gracefully: if a kernel will not load, the affected path
+falls back to plain PyTorch rather than failing the graph.
+
+---
+
+## 3. Installation
+
+```powershell
+cd ComfyUI\custom_nodes
+
+git clone https://github.com/ggg233m/ComfyUI-OmniXPU.git
+git clone https://github.com/ggg233m/ComfyUI-GGUF-XPU.git
+
+# Optional: keep the upstream remotes for later merges
+cd ComfyUI-OmniXPU
+git remote add upstream https://github.com/Blackwood416/ComfyUI-OmniXPU.git
+cd ../ComfyUI-GGUF-XPU
+git remote add upstream https://github.com/xiangyuT/ComfyUI-GGUF-XPU.git
+```
+
+Then apply the core patches (`patches/`), see §4.
+
+---
+
+## 4. Core patches
+
+Five changes to ComfyUI itself. They are **not** injectable: they sit inside
+functions ComfyUI calls directly, and wrapping them from a custom node would
+either copy hundreds of lines or break on the next upstream change.
+
+| # | File | What it fixes | Default |
+|---|---|---|---|
+| ② | `comfy/ops.py` | `transfer_stream` for VBAR | always on |
+| ③ | `comfy/text_encoders/llama.py` | fused causal attention | always on |
+| ⑤ | `comfy/model_management.py` | TE residency cap | env, off by default |
+| ⑥ | `comfy/sd.py` | H3 fixed VRAM budget | env, off by default |
+| ⑦ | `comfy/sd1_clip.py` | TE compute dtype | env, off by default |
+
+> **The SDPA query-chunking fix is not in this list.** It lives in
+> `ComfyUI-OmniXPU/adapters/attention.py` and is injected at startup, because
+> it only affects XPU and ComfyUI never needs to know about it. That keeps one
+> more file out of the patch set.
+
+### Baseline: ComfyUI v0.47.0
+
+```
+ComfyUI v0.47.0 (237920dcc) + patches/  →  verified working
+```
+
+The patches were generated against **v0.47.0** and contain only additions -
+no upstream code is removed. Total diff: **+79 / -11 lines** across five files.
+
+Applying them to a **newer** ComfyUI may fail on context; each patch is small
+enough to port by hand. Applying them to **v0.44.2** will fail on all five,
+because upstream rewrote the surrounding code between those releases.
+
+| Patch | Size | Lines | What to port if it fails |
+|---|---|---:|---|
+| ② | 2.5 KB | +10 -4 | the `transfer_stream` keyword, the early return in `ensure_offload_stream`, and the `group_faults` dict conversion |
+| ③ | 4.0 KB | +18 -2 | `use_fused_causal` in `Llama2_.forward` and the `is_causal` plumbing through `Attention.forward` |
+| ⑤ | 2.2 KB | +25 -0 | the `COMFY_TE_VRAM_CAP_GB` block and the `h3_fixed_vram` clamp in `load_models_gpu` |
+| ⑥ | 1.8 KB | +13 -2 | the `h3_fixed_vram` block in `load_diffusion_model_state_dict` |
+| ⑦ | 2.8 KB | +13 -3 | the `COMFY_TE_COMPUTE_DTYPE` constant and the three `out_dtype` call sites |
+
+### Applying
+
+```powershell
+cd ComfyUI
+git checkout 237920dcc            # v0.47.0
+git apply --check ./patches/*.patch   # dry run
+git apply ./patches/*.patch
+```
+
+Verify afterwards - the SDPA chunking should be present even though no patch
+touched `attention.py`, because the plugin injects it:
+
+```powershell
+python -c "from comfy.ldm.modules import attention; print(hasattr(attention.attention_pytorch, '__omnixpu_sdpa_chunk_original__'))"
+# True after ComfyUI has loaded ComfyUI-OmniXPU once
+```
+
+## 4b. What you lose without the patches
+
+The two plugins work on their own, but five of the optimizations live in
+ComfyUI itself. This is what changes if you install only the plugins.
+
+| Patch | What it provides | Without it |
+|---|---|---|
+| ② `transfer_stream` | VBAR weight transfer on a caller-supplied stream | Prefetch cannot overlap with compute; weight staging serialises |
+| ③ `fused causal` | SDPA's internal causal handling instead of a materialised S×S mask | Text encoder allocates an extra S×S matrix per prefill |
+| ⑤ `COMFY_TE_VRAM_CAP_GB` | Cap the resident part of a text encoder | **A 14.6 GB GGUF encoder fills the card and OOMs during the first MLP** |
+| ⑥ `COMFY_H3_FIXED_VRAM_GIB` | Fixed weight budget for MiniMax-H3 | Long H3 sequences have no VRAM ceiling |
+| ⑦ `COMFY_TE_COMPUTE_DTYPE` | Text-encoder compute precision override | Encoder activations stay fp32, doubling the peak |
+
+Only ⑤ and ⑥ are correctness issues; ②③⑦ are performance.
+
+### The one setting that matters without patches
+
+`OMNIXPU_XPU_MEMORY_FRACTION=0` ships **in the plugin**, not in a patch. It
+stops the allocator from pinning a hard 15.40 GiB ceiling, so a request that
+does not fit spills into shared memory instead of raising OOM:
+
+```bat
+set OMNIXPU_XPU_MEMORY_FRACTION=0
+```
+
+With that set, a plugin-only install will finish rather than crash - but every
+spill crosses PCIe, so expect a large slowdown. The patches are what let the
+encoder stay on the card.
+
+### Why these are not folded into the plugins
+
+③⑤⑦ rewrite generic text-encoder code paths in ComfyUI
+(`llama.py`, `model_management.py`, `sd1_clip.py`). They apply to every
+`TEModel`/`ClipModel`/`SDClipModel`, not just GGUF-quantized ones, so folding
+them into ComfyUI-GGUF would mean the plugin wrapping ComfyUI internals for all
+models. Keeping them as patches keeps the plugin's scope honest.
+
+---
+
+## 5. Environment variables
+
+Everything below is **off by default** unless the Default column says otherwise.
+Set them in your launcher `.bat` before starting ComfyUI.
+
+### 5.1 Memory (the ones that matter on 16 GB)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `COMFY_TE_VRAM_CAP_GB` | `0` (off) | Cap how much of a text encoder stays resident. The rest streams per block. |
+| `COMFY_H3_FIXED_VRAM_GIB` | `0` (off) | Fixed weight budget for MiniMax-H3; remaining weights stream from CPU. XPU only. |
+| `COMFY_TE_COMPUTE_DTYPE` | `float32` | Text-encoder compute precision. `bfloat16` roughly halves the peak. **Spell it out** - `bf16` silently falls back to float32. |
+| `OMNIXPU_H3_SLICED_QKV` | `1` (on) | Project Q/K/V one head group at a time. Saves ~4.2 GiB peak at 118k tokens. |
+
+Suggested values for a 16 GB card running a 32B GGUF encoder:
+
+```bat
+set COMFY_TE_VRAM_CAP_GB=10
+set COMFY_TE_COMPUTE_DTYPE=bfloat16
+```
+
+On 24 GB or more you do not need any of these.
+
+### 5.2 Sparse attention
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OMNIXPU_SPARSE_ATTENTION` | `1` (on) | Enable the sparse adapter at all |
+| `OMNIXPU_H3_SLICED_QKV_MIN_TOKENS` | `16384` | Below this, use the un-sliced QKV path |
+| `OMNIXPU_H3_SLICED_QKV_HEADS` | `14` | Heads per slice |
+| `OMNIXPU_SOL_HEAD_CHUNK` | auto | Kernel head chunk (7 when sliced) |
+| `OMNIXPU_DENSE_V2` | `1` (on) | Use the v2 dense kernel |
+| `OMNIXPU_SOL_V2` | `1` (on) | Use the v2 sparse kernel |
+| `OMNIXPU_DG2_CONVROT_FUSED` | `1` (on) | Fused ConvRot quantization |
+
+### 5.3 Prefetch
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OMNIXPU_H3_SAMPLING_PREFETCH` | `1` (on) | Block lookahead prefetch |
+| `OMNIXPU_H3_LOOKAHEAD` | `0` (off) | Extra lookahead depth |
+| `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` (on) | Prefetch behind the current block |
+| `OMNIXPU_H3_EVENT_RELEASE` | `0` (off) | Release events eagerly |
+
+### 5.4 GGUF
+
+| Variable | Default | Effect |
+|---|---|---|
+| `COMFYUI_GGUF_BACKEND` | `auto` | `auto` / `xpu` / `kitchen` / `torch` |
+| `COMFYUI_GGUF_XPU_SYCL` | `1` (on) | Native SYCL dequantization |
+| `COMFYUI_GGUF_H3_REF_CACHE` | `1` (on) | Cache reference conditioning between passes |
+| `COMFYUI_GGUF_TE_RESIDENCY_OPT` | `1` (on) | Optimize encoder residency |
+
+### 5.5 Backend selection
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OMNI_ATTN_BACKEND` | `torch` on Windows | `esimd` enables the DG2 kernels; `torch` forces plain SDPA |
+| `OMNIXPU_ENABLE` | `1` (on) | Master switch for all OmniXPU patches |
+| `OMNIXPU_ATTENTION` | `1` (on) | Attention adapter only |
+
+> **Note on `OMNI_ATTN_BACKEND`:** on Windows the default is `torch`. The DG2
+> kernels only engage when you set `esimd`. This is deliberate - the kernels are
+> faster only for certain sequence lengths, and `adapters/attention.py` already
+> routes short sequences back to torch SDPA.
+
+---
+
+## 6. Feature behaviour by hardware
+
+| Feature | A770 / DG2 | Other Intel GPU | NVIDIA / AMD |
+|---|---|---|---|
+| SDPA query chunking (①) | on | on | on when fp32 slab > 2.5 GiB |
+| `is_causal` fusion (③) | on | on | on (falls back if Flash/Sage active) |
+| DG2 sparse kernels | on | no (no `.pyd` for the arch) | no |
+| SYCL GGUF dequant | AOT build | SPIR-V build (JIT, ~0.6 s once) | no |
+| Sliced QKV | on | on | on |
+| H3 fixed VRAM (⑥) | XPU only | XPU only | no-op |
+
+Nothing here is A770-exclusive in a way that degrades other hardware: every
+optimization is either gated by a runtime condition or off by default.
+
+---
+
+## 6b. Measured performance
+
+Arc A770 16 GB, Windows, torch 2.15.0+xpu, MiniMax-H3 with a 227-frame
+reference video, `sol-attn` at `tau=1.2`, `sink_conditioning=exact_kv_precise`,
+`dense_blocks="0-2,-1"`.
+
+### Per-step timings
+
+| Pass | Tokens | Steps | Sparse steps | Dense steps | Wall clock |
+|---|---:|---:|---|---|---:|
+| Pass 1 | 81,724 | 5 | 111-126 s | 292-312 s | 15:36 |
+| Pass 2 | 118,576 | 4 | 251-258 s | 620 s | 23:08 |
+
+Both passes in one prompt: **52:08**, no OOM.
+
+The dense steps are the ones outside the `start_percent`/`end_percent` window.
+With `shift_video=6.0` the window maps to `sigma_end=0.400` at
+`end_percent=0.9`, so a final step at `sigma=0.167` runs dense by design - that
+is the 620 s entry. Raise `end_percent` to 0.98 if you want it sparse instead.
+
+### What the sparse path buys
+
+```
+dense  292-312 s/step   (81,724 tokens)
+sparse 111-126 s/step
+       -> ~2.6x
+```
+
+### Encoder residency
+
+With `COMFY_TE_VRAM_CAP_GB=12` on a 14,658 MB encoder:
+
+```
+Capping text-encoder VRAM residency: 12832 MB -> 12288 MB
+loaded partially; 12288.00 MB usable, 12181.75 MB loaded, 992.19 MB offloaded
+VRAM after load: 12,206 MB allocated, 1,529 MB free
+```
+
+Without the cap the same encoder leaves 956 MB free and OOMs on the first MLP
+(728 MB request, 279 MB available).
+
+### Encoder load time
+
+~85-90 s for the 14.6 GB GGUF encoder, dominated by dequantization and the
+partial load. This is inherent to the model size, not a regression.
+
+---
+
+## 7. Verification
+
+After starting ComfyUI, check:
+
+```powershell
+# Should list exact_kv_precise and hide vsa
+curl http://127.0.0.1:8188/object_info/BlockSparseAttention
+```
+
+Expected in the log:
+
+```
+[OmniXPU] sparse_attention_adapter: applied
+[OmniXPU] DG2 sparse attention: 118576 tokens
+[OmniXPU] H3 sliced QKV attention (sparse): heads=56 group=14 seq=118576 hc=7
+ComfyUI-GGUF: loaded native SYCL GGUF dequant (gguf_dequant_xpu_dg2.pyd)
+```
+
+If you see `DG2 producer declined` instead, the kernel did not load - check that
+`sol_attn_dg2/sol_sparse_dg2_v2.pyd` exists and matches your torch build.
+
+---
+
+## 8. Rebuilding the kernels
+
+Only needed if you change the C++ sources or your torch version.
+
+```powershell
+cd ComfyUI-OmniXPU\sol_attn_dg2
+build_v2.bat
+
+cd ..\..\ComfyUI-GGUF-XPU\xpu_dequant
+build_xpu_dequant.bat
+```
+
+Both scripts expect oneAPI 2026.0 at `D:\Program Files (x86)\Intel\oneAPI`.
+Edit the path at the top if yours differs.
+
+The GGUF build produces two variants:
+
+- `gguf_dequant_xpu_dg2.pyd` — AOT for Xe-HPG, starts in ~9 ms, DG2 only
+- `gguf_dequant_xpu_spir64.pyd` — plain SPIR-V, JIT-compiles on first call
+  (~590 ms once, then identical), runs on any Intel GPU
+
+`dequant.py` prefers the AOT build on Arc A-series and falls back to SPIR-V
+elsewhere. Both are committed so a clone works without a compiler.

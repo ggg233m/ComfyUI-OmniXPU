@@ -1,0 +1,29 @@
+diff --git a/comfy/sd.py b/comfy/sd.py
+index c64a0b390..fdfb8964f 100644
+--- a/comfy/sd.py
++++ b/comfy/sd.py
+@@ -2574,11 +2574,22 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
+         model_config.optimizations["fp8"] = True
+ 
+     model = model_config.get_model(new_sd, "")
+-    ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
++    h3_fixed_vram = 0
++    if (isinstance(model, comfy.model_base.MiniMaxH3)
++            and load_device.type == "xpu" and offload_device.type == "cpu"
++            and comfy.memory_management.aimdo_enabled and not disable_dynamic):
++        cap_gib = float(os.environ.get("COMFY_H3_FIXED_VRAM_GIB", "0"))
++        if math.isfinite(cap_gib) and cap_gib > 0:
++            h3_fixed_vram = int(cap_gib * 1024 ** 3)
++    ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic or h3_fixed_vram else comfy.model_patcher.CoreModelPatcher
+     model_patcher = ModelPatcher(model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(new_sd))
+     if not model_management.is_device_cpu(offload_device):
+         model.to(offload_device)
+-    model.load_model_weights(new_sd, "", assign=model_patcher.is_dynamic())
++    # 保留 CPU 文件映射，避免用另一份匿名内存复制整个 H3 检查点。
++    model.load_model_weights(new_sd, "", assign=model_patcher.is_dynamic() or bool(h3_fixed_vram))
++    if h3_fixed_vram:
++        model.h3_fixed_vram = h3_fixed_vram
++        logging.info("MiniMax H3 固定显存权重预算 %.2f GiB，其余权重由 CPU 按需传输", h3_fixed_vram / 1024 ** 3)
+     left_over = sd.keys()
+     if len(left_over) > 0:
+         logging.info("left over keys in diffusion model: {}".format(left_over))

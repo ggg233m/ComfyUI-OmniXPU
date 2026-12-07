@@ -1,0 +1,36 @@
+diff --git a/comfy/model_management.py b/comfy/model_management.py
+index 85c78b71a..1089cb409 100644
+--- a/comfy/model_management.py
++++ b/comfy/model_management.py
+@@ -1028,6 +1028,31 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
+             lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
+             lowvram_model_memory = lowvram_model_memory - loaded_memory
+ 
++            # A GGUF text encoder dequantises to fp32 and then wants the whole
++            # weight set resident, which on a 16 GB card leaves no room for the
++            # activations and pushes every intermediate buffer into shared
++            # memory over PCIe. Cap the resident part so the activations have
++            # somewhere to live; the remainder is streamed per block instead.
++            _te_cap_gb = float(os.environ.get("COMFY_TE_VRAM_CAP_GB", "0") or 0)
++            if _te_cap_gb > 0:
++                _base = type(model.model).__name__
++                if "TEModel" in _base or "ClipModel" in _base:
++                    _cap = int(_te_cap_gb * 1024 ** 3)
++                    if lowvram_model_memory > _cap:
++                        logging.info(
++                            "Capping text-encoder VRAM residency: %.0f MB -> %.0f MB (COMFY_TE_VRAM_CAP_GB=%.1f)",
++                            lowvram_model_memory / (1024 ** 2), _cap / (1024 ** 2), _te_cap_gb,
++                        )
++                        lowvram_model_memory = _cap
++
++            h3_fixed_vram = getattr(model.model, "h3_fixed_vram", 0)
++            if h3_fixed_vram and lowvram_model_memory and vram_set_state != VRAMState.NO_VRAM:
++                # 预算按总驻留计算，同时保留调度器为推理所需的最低空闲量。
++                budget = min(h3_fixed_vram, max(0.1, current_free_mem - minimum_memory_required))
++                lowvram_model_memory = min(lowvram_model_memory, budget - loaded_memory)
++                if lowvram_model_memory == 0:
++                    lowvram_model_memory = 0.1
++
+             if lowvram_model_memory == 0:
+                 lowvram_model_memory = 0.1
+ 

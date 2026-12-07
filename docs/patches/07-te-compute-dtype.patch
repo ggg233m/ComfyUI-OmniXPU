@@ -1,0 +1,48 @@
+diff --git a/comfy/sd1_clip.py b/comfy/sd1_clip.py
+index 0fb9fc339..3e1f3dc37 100644
+--- a/comfy/sd1_clip.py
++++ b/comfy/sd1_clip.py
+@@ -13,6 +13,16 @@ import logging
+ import numbers
+ import re
+ 
++# Text-encoder activation precision. Upstream hardcodes float32 throughout this
++# module to match the fp32 upcast inside the TE implementations. That is fine for
++# full-precision checkpoints, but for a GGUF (4-bit) encoder the dequantised
++# weights and every activation inherit it, which doubles the peak and, on a card
++# that barely fits the encoder, forces the tensors into shared memory.
++# Opt-in override; the default keeps upstream behaviour bit-for-bit.
++_TE_DTYPE_NAME = os.environ.get("COMFY_TE_COMPUTE_DTYPE", "float32").strip() or "float32"
++_TE_COMPUTE_DTYPE = getattr(torch, _TE_DTYPE_NAME, torch.float32)
++
++
+ def gen_empty_tokens(special_tokens, length):
+     start_token = special_tokens.get("start", None)
+     end_token = special_tokens.get("end", None)
+@@ -214,7 +224,7 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
+                 index += 1
+ 
+             tokens_embed = torch.tensor([tokens_temp], device=device, dtype=torch.long)
+-            tokens_embed = self.transformer.get_input_embeddings()(tokens_embed, out_dtype=torch.float32)
++            tokens_embed = self.transformer.get_input_embeddings()(tokens_embed, out_dtype=_TE_COMPUTE_DTYPE)
+             index = 0
+             pad_extra = 0
+             embeds_info = []
+@@ -238,7 +248,7 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
+                     continue
+ 
+                 ind = index + o[0]
+-                emb = emb.view(1, -1, emb.shape[-1]).to(device=device, dtype=torch.float32)
++                emb = emb.view(1, -1, emb.shape[-1]).to(device=device, dtype=_TE_COMPUTE_DTYPE)
+                 emb_shape = emb.shape[1]
+                 if emb.shape[-1] == tokens_embed.shape[-1]:
+                     tokens_embed = torch.cat([tokens_embed[:, :ind], emb, tokens_embed[:, ind:]], dim=1)
+@@ -251,7 +261,7 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
+                     logging.warning("WARNING: shape mismatch when trying to apply embedding, embedding will be ignored {} != {}".format(emb.shape[-1], tokens_embed.shape[-1]))
+ 
+             if pad_extra > 0:
+-                padd_embed = self.transformer.get_input_embeddings()(torch.tensor([[self.special_tokens["pad"]] * pad_extra], device=device, dtype=torch.long), out_dtype=torch.float32)
++                padd_embed = self.transformer.get_input_embeddings()(torch.tensor([[self.special_tokens["pad"]] * pad_extra], device=device, dtype=torch.long), out_dtype=_TE_COMPUTE_DTYPE)
+                 tokens_embed = torch.cat([tokens_embed, padd_embed], dim=1)
+                 attention_mask = attention_mask + [0] * pad_extra
+ 
