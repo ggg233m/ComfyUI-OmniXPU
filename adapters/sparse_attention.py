@@ -369,7 +369,9 @@ _log = logging.getLogger("ComfyUI-OmniXPU")
 _XPU_SOL_V2_LIBRARY = str(
     Path(__file__).resolve().parent.parent / "sol_attn_dg2" / "sol_sparse_dg2_v2.pyd"
 )
-_XPU_SOL_LEGACY_LIBRARY = r"G:\AI\_sol_port_test\sol_sparse_simd16_fold_v.pyd"
+_XPU_SOL_LEGACY_LIBRARY = str(
+    Path(__file__).resolve().parent.parent / "sol_attn_dg2" / "sol_sparse_simd16_fold_v.pyd"
+)
 _XPU_SOL_LIBRARY = _XPU_SOL_V2_LIBRARY
 _H3_SPARSE_HEADS_PER_CALL = 14
 _xpu_sol = None
