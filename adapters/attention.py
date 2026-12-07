@@ -733,11 +733,136 @@ def get_stats():
     }
 
 
+_SDPA_PATCH_MARKER = "__omnixpu_sdpa_chunk_original__"
+
+
+def _sdpa_query_chunk(q_seq, element_size, batch, heads):
+    """Query-chunk size whose fp32 score slab stays small enough to allocate.
+
+    The XPU MATH backend materialises (batch, heads, chunk, q_seq) in fp32, so
+    one row costs batch*heads*q_seq*4 bytes. Free memory is a poor guide here:
+    mem_get_info() reports the caching allocator's reserved pool, which is
+    fragmented by the time attention runs, so a budget derived from it can ask
+    for a slab the allocator cannot satisfy contiguously. Cap the slab itself
+    instead, and only shrink further when the device really is tight.
+    """
+    if q_seq <= 1:
+        return q_seq
+    per_row = max(1, batch * heads * q_seq * 4)  # fp32 slab, see caller guard
+    # Hard ceiling on one slab: 64 MiB is small enough to fit in almost any
+    # fragmentation pattern, and large enough to keep the loop overhead low.
+    target = 64 * 1024 * 1024
+    chunk = max(1, target // per_row)
+    try:
+        free, _total = torch.xpu.mem_get_info()
+        # Never ask for more than an eighth of what is currently reported free.
+        budget = max(int(free * 0.125), 16 * 1024 * 1024)
+        chunk = min(chunk, max(1, budget // per_row))
+    except Exception:
+        pass
+    return max(1, min(int(chunk), q_seq))
+
+
+def _adapt_sdpa(upstream):
+    """Chunk the query dimension of fp32 SDPA so the score slab can be allocated.
+
+    XPU builds of torch have no flash / mem-efficient SDPA kernels, so the MATH
+    backend materialises the full (b, heads, S, S) score matrix. With a fp32 text
+    encoder and a long prompt that matrix reaches several GiB and cannot be
+    allocated in one go, which is an OOM that no amount of freeing prevents.
+
+    Splitting the query dimension keeps each slab small. The result is
+    numerically identical to the unchunked call: the softmax normaliser is over
+    the key dimension, which stays whole.
+
+    bf16/fp16 are left alone. They run through a fused kernel whose peak is
+    already small, and chunking them would re-read the whole K/V slab once per
+    chunk - thousands of passes over a 1.2 GB tensor for a long DiT sequence.
+    """
+    original = getattr(upstream, "attention_pytorch", None)
+    if original is None:
+        return False, "upstream has no attention_pytorch"
+    if hasattr(original, _SDPA_PATCH_MARKER):
+        return True, "already adapted"
+    reshape = getattr(upstream, "_reshape_qkv_to_heads", None)
+    if reshape is None:
+        return False, "upstream has no _reshape_qkv_to_heads"
+
+    def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None,
+                          skip_reshape=False, skip_output_reshape=False, **kwargs):
+        import comfy.ops
+
+        if skip_reshape:
+            b, _, _, dim_head = q.shape
+        else:
+            b, _, dim_head = q.shape
+            dim_head //= heads
+            q, k, v = reshape(q, k, v, b, heads, dim_head,
+                              kwargs.get("enable_gqa", False), expand_kv=False)
+            q, k, v = map(lambda t: t.transpose(1, 2), (q, k, v))
+
+        if mask is not None:
+            if mask.ndim == 2:
+                mask = mask.unsqueeze(0)
+            if mask.ndim == 3:
+                mask = mask.unsqueeze(1)
+
+        sdpa_extra = {k: v for k, v in kwargs.items() if k in ("scale", "enable_gqa")}
+        is_causal = bool(kwargs.get("is_causal", False)) and mask is None
+
+        q_seq = q.shape[2]
+        # A single XPU allocation above ~3 GiB is unreliable even with the
+        # shared-memory ceiling lifted, so 2.5 GiB is the split threshold.
+        full_slab = b * q.shape[1] * q_seq * q_seq * q.element_size()
+        needs_split = q.element_size() >= 4 and full_slab > 2560 * 1024 * 1024
+        chunk = _sdpa_query_chunk(q_seq, q.element_size(), b, q.shape[1]) if needs_split else q_seq
+
+        if chunk >= q_seq:
+            out = comfy.ops.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=is_causal, **sdpa_extra)
+            if not skip_output_reshape:
+                out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
+            return out
+
+        out = torch.empty((b, q_seq, heads * dim_head), dtype=q.dtype,
+                          layout=q.layout, device=q.device)
+        kv_seq = k.shape[2]
+        for qi in range(0, q_seq, chunk):
+            qe = min(qi + chunk, q_seq)
+            m = mask
+            if is_causal:
+                m = torch.empty((qe - qi, kv_seq), dtype=q.dtype, device=q.device)
+                m.fill_(torch.finfo(q.dtype).min / 4).triu_(qi + 1)
+            elif mask is not None and mask.shape[-2] == q_seq:
+                m = mask[..., qi:qe, :]
+            part = comfy.ops.scaled_dot_product_attention(
+                q[:, :, qi:qe], k, v, attn_mask=m, dropout_p=0.0, is_causal=False, **sdpa_extra)
+            out[:, qi:qe] = part.transpose(1, 2).reshape(b, qe - qi, heads * dim_head)
+            del part
+        return out
+
+    setattr(attention_pytorch, _SDPA_PATCH_MARKER, original)
+    upstream.attention_pytorch = attention_pytorch
+    return True, ""
+
+
 def apply():
     global _backend_sdp, _backend_name
     import sys
 
     probe = sys.modules.get("ComfyUI-OmniXPU.probe")
+
+    # The SDPA chunking fix is independent of the attention backend choice:
+    # it only matters when PyTorch SDPA materialises an fp32 score slab too
+    # large to allocate, which is the case on XPU regardless of whether the
+    # DG2 kernels handle the rest. Apply it before any early return below.
+    try:
+        from comfy.ldm.modules import attention as _upstream_attn
+        _sdpa_ok, _sdpa_note = _adapt_sdpa(_upstream_attn)
+        if not _sdpa_ok:
+            log_debug_event("sdpa_chunk_skipped", {"reason": _sdpa_note})
+    except Exception as _sdpa_exc:
+        log_debug_event("sdpa_chunk_failed", {"error": str(_sdpa_exc)})
     target = _omni_xpu_target()
 
     # Resolve the requested backend.
