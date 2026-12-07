@@ -846,11 +846,72 @@ def _adapt_sdpa(upstream):
     return True, ""
 
 
+_CORE_PATCH_PROBES = (
+    # (label, module, attribute or source marker, what breaks without it)
+    ("05-te-vram-cap", "comfy.model_management", "COMFY_TE_VRAM_CAP_GB",
+     "a 14.6 GB GGUF text encoder can fill the card and OOM on the first MLP"),
+    ("06-h3-fixed-vram", "comfy.sd", "COMFY_H3_FIXED_VRAM_GIB",
+     "MiniMax-H3 long sequences have no VRAM ceiling"),
+    ("07-te-compute-dtype", "comfy.sd1_clip", "COMFY_TE_COMPUTE_DTYPE",
+     "text-encoder activations stay fp32 and double the peak"),
+    ("03-fused-causal", "comfy.text_encoders.llama", "use_fused_causal",
+     "the text encoder materialises an extra SxS causal mask per prefill"),
+    ("02-vbar-transfer-stream", "comfy.ops", "transfer_stream",
+     "weight prefetch cannot overlap with compute"),
+)
+
+
+def _report_missing_core_patches():
+    """Warn about the ComfyUI-side patches this install depends on.
+
+    Those patches live in ComfyUI, not here, and upstream edits the files they
+    touch on almost every commit - so an upgrade silently drops them. Detecting
+    that at startup is the difference between a clear log line and an OOM two
+    hours into a render.
+
+    Only 05 and 06 are correctness issues; the rest cost speed. The stopgap for
+    a missing 05 is OMNIXPU_XPU_MEMORY_FRACTION=0, which lets the allocator
+    spill instead of raising.
+    """
+    import importlib
+
+    missing = []
+    for label, mod_name, marker, consequence in _CORE_PATCH_PROBES:
+        try:
+            mod = importlib.import_module(mod_name)
+            src = getattr(mod, "__file__", None)
+            found = marker in open(src, encoding="utf-8").read() if src else False
+        except Exception:
+            found = False
+        if not found:
+            missing.append((label, consequence))
+
+    if not missing:
+        return
+
+    logging.warning(
+        "[OmniXPU] %d core patch(es) not found in this ComfyUI - see "
+        "docs/INSTALL.md for how to apply or port them:", len(missing)
+    )
+    for label, consequence in missing:
+        logging.warning("[OmniXPU]   %s missing: %s", label, consequence)
+    if any(label.startswith(("05", "06")) for label, _ in missing):
+        logging.warning(
+            "[OmniXPU] stopgap for the missing VRAM caps: set "
+            "OMNIXPU_XPU_MEMORY_FRACTION=0 so the allocator spills into shared "
+            "memory instead of raising OOM. It will be slow, but it will finish."
+        )
+
+
 def apply():
     global _backend_sdp, _backend_name
     import sys
 
     probe = sys.modules.get("ComfyUI-OmniXPU.probe")
+
+    # Warn about ComfyUI-side patches this install relies on. They live
+    # upstream and an upgrade drops them silently, so surface that at startup.
+    _report_missing_core_patches()
 
     # The SDPA chunking fix is independent of the attention backend choice:
     # it only matters when PyTorch SDPA materialises an fp32 score slab too
