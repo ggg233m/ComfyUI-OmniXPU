@@ -17,6 +17,7 @@ _MARKER = "__omnixpu_sparse_eligibility_original__"
 _SINKS_MARKER = "__omnixpu_precise_sink_original__"
 _SELECTION_MARKER = "__omnixpu_selection_original__"
 _EXECUTOR_MARKER = "__omnixpu_executor_original__"
+_ELIGIBILITY_MARKER = "__omnixpu_eligibility_original__"
 _SINK_MODE = "exact_kv_precise"
 _SINK_MODE_TOOLTIP_SUFFIX = (
     " exact_kv_precise: same as exact_kv_and_rows but the exact-KV window stops at the "
@@ -179,6 +180,83 @@ def _adapt_node_schema(node_cls):
     return True, ""
 
 
+def _adapt_eligibility(upstream):
+    """Let the upstream eligibility guards accept XPU.
+
+    Upstream hardcodes two CUDA-only checks: `device.type != "cuda"` in both
+    guards, and a gate on ck.sol_attn_is_available(), which resolves to a
+    CUDA/HIP build here. On XPU both reject every call, so h3_eligible never
+    returns True and the DG2 producer below is never reached - the model runs
+    dense no matter what tau says.
+
+    Replace both guards: accept xpu, and gate on this module's own kernel probe
+    instead of Kitchen's. The CUDA branches are left exactly as upstream wrote
+    them, so behaviour there is unchanged.
+    """
+    import torch
+    head_dim = int(getattr(upstream, "HEAD_DIM", 128))
+    orig_generic = upstream._ineligible
+    orig_h3 = upstream.h3_eligible
+    if hasattr(orig_h3, _ELIGIBILITY_MARKER):
+        return True, "already adapted"
+
+    def _ineligible(q, k, v, dim_head):
+        if q.device.type not in ("cuda", "xpu"):
+            return "not on CUDA or XPU"
+        if q.device.type == "cuda":
+            if not ck.sol_attn_is_available(q.device):
+                return "no compiled sol_attn kernel for this GPU"
+        elif not xpu_sol_available():
+            return "no compiled DG2 sol_attn kernel"
+        if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return f"dtype {q.dtype} (kernel takes bf16/fp16)"
+        if dim_head != head_dim:
+            return f"head_dim {dim_head} != {head_dim}"
+        if q.shape != k.shape or q.shape != v.shape:
+            return "cross-attention or GQA (kept dense)"
+        if k.dtype != q.dtype or v.dtype != q.dtype:
+            return f"mixed dtypes {q.dtype}/{k.dtype}/{v.dtype}"
+        return None
+
+    def h3_eligible(attn, x, rope_freqs, transformer_options, patch, block_index):
+        # comfyui-kjnodes' low-VRAM block hands h over in a list so the attention
+        # override can release it right after the qkv GEMM.
+        if isinstance(x, list):
+            x = x[0]
+        n_tokens = x.shape[0]
+        if (rope_freqs is None or x.dtype != torch.bfloat16
+                or x.device.type not in ("cuda", "xpu")
+                or attn.head_dim != head_dim):
+            return False
+        reason = patch.dense_reason(transformer_options, n_tokens, block_index)
+        if reason is None:
+            if x.device.type == "cuda":
+                if not ck.sol_attn_is_available(x.device):
+                    reason = "no compiled sol_attn kernel for this GPU"
+            elif patch.vsa:
+                # VSA needs 3D cube tiling and a learned coarse branch; the XPU
+                # producer is plain block-sparse, so a VSA checkpoint would
+                # produce wrong output rather than degrade.
+                reason = "VSA needs 3D cube tiling; not supported on XPU"
+            elif not xpu_sol_available():
+                reason = "no compiled DG2 sol_attn kernel"
+        if reason is not None:
+            patch.log_once(("dense", n_tokens, reason), f"dense ({n_tokens} tokens): {reason}")
+            return False
+        if patch.vsa:
+            layout = transformer_options.get("minimax_h3_layout")
+            if layout is None or layout.seq_len != n_tokens:
+                patch.log_once("no_layout", "no H3 layout for this call; running dense")
+                return False
+        return True
+
+    setattr(h3_eligible, _ELIGIBILITY_MARKER, orig_h3)
+    setattr(_ineligible, _ELIGIBILITY_MARKER, orig_generic)
+    upstream.h3_eligible = h3_eligible
+    upstream._ineligible = _ineligible
+    return True, ""
+
+
 def _adapt_executor(upstream):
     """Route H3 sparse attention through the DG2 kernel on XPU.
 
@@ -256,29 +334,21 @@ def apply():
 
     adapted_schema, schema_note = _adapt_node_schema(node_cls)
     adapted_sink, sink_note = _adapt_sinks(patch_cls)
+    adapted_elig, elig_note = _adapt_eligibility(upstream)
+    if not adapted_elig:
+        return False, "eligibility adaptation failed"
     adapted_exec, exec_note = _adapt_executor(upstream)
     if not adapted_exec:
         return False, "executor adaptation failed"
-    notes = [n for n in (schema_note, sink_note, exec_note) if n]
+    notes = [n for n in (schema_note, sink_note, exec_note, elig_note) if n]
     if not adapted_schema or not adapted_sink:
         return False, "XPU sparse adaptation failed: " + "; ".join(notes)
 
-    try:
-        import comfy_kitchen as ck
-        if not ck.sol_attn_is_available():
-            return False, "complete native XPU Sol API is unavailable"
-        functions = (upstream._ineligible, upstream.h3_eligible)
-        patched_eligibility = all(hasattr(f, _MARKER) for f in functions)
-        if not patched_eligibility and any(hasattr(f, _MARKER) for f in functions):
-            return False, "upstream sparse eligibility is partially patched"
-        # Build both replacements before changing either module binding.
-        generic = None if patched_eligibility else _extend_device_guard(functions[0], "q")
-        h3 = None if patched_eligibility else _extend_device_guard(functions[1], "x")
-    except (ImportError, AttributeError, OSError, TypeError, ValueError, SyntaxError) as exc:
-        return False, f"upstream sparse eligibility is unsupported: {exc}"
-
-    if not patched_eligibility:
-        upstream._ineligible, upstream.h3_eligible = generic, h3
+    # The eligibility guards above already probe the DG2 kernel, so a missing
+    # kernel only leaves the node usable in dense mode - report it as such
+    # instead of failing the whole adapter.
+    if not xpu_sol_available():
+        return False, "DG2 sol kernel unavailable; node stays dense"
     return True, "; ".join(notes)
 
 
