@@ -858,6 +858,8 @@ _CORE_PATCH_PROBES = (
      "the text encoder materialises an extra SxS causal mask per prefill"),
     ("02-vbar-transfer-stream", "comfy.ops", "transfer_stream",
      "weight prefetch cannot overlap with compute"),
+    ("08-h3-prefetch-after-block", "comfy.ldm.minimax.model", "after_block",
+     "H3 prefetch never submits: GPU submissions stay at zero while host read-ahead still runs"),
 )
 
 

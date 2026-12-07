@@ -181,6 +181,27 @@ set COMFY_TE_COMPUTE_DTYPE=bfloat16
 
 On 24 GB or more you do not need any of these.
 
+#### Why 10 and not 12
+
+The cap trades resident weights against activation headroom, and the encoder is
+limited by the latter. Measured on an A770 with a 14,658 MB GGUF text encoder
+(Qwen3-VL-32B, 8,640 tokens):
+
+| Cap | Weights resident | Offloaded | Free for activations | Encoder time |
+|---:|---:|---:|---:|---:|
+| 12 GB | 12,206 MB | 992 MB | 1,370 MB | 301.6 s |
+| **10 GB** | **9,866 MB** | **3,265 MB** | **3,737 MB** | **159.0 s** |
+| 9 GB | 8,842 MB | 4,288 MB | 4,791 MB | ~159 s |
+
+Going from 12 to 10 nearly halves the encoder pass because activations stop
+spilling into shared memory. Dropping to 9 buys nothing more - 3.7 GB of
+headroom is already enough - while offloading another gigabyte of weights. That
+makes 10 the knee of the curve.
+
+Note that the extra offload costs nothing measurable: 4,288 MB at cap 9 runs at
+the same speed as 3,265 MB at cap 10, so the transfers are fully hidden behind
+compute. The limit is activation space, not PCIe.
+
 ### 5.2 Sparse attention
 
 | Variable | Default | Effect |
