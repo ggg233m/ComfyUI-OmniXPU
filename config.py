@@ -120,9 +120,12 @@ class Config:
             master
             and os.environ.get("OMNIXPU_WRITABLE_WEIGHTS", "1") != "0"
         )
+        # 默认关闭：XPU 侧不真锁页，32 GB 内存配合 --fast-disk/大模型时
+        # HostBuffer 匿名私有内存会挤爆 RAM 触发 pagefile 抖动和 _steal_pin 同步；
+        # 仅在大内存慢盘场景按需设 OMNIXPU_XPU_RAM_STAGING=1 开启。
         self.xpu_ram_staging = (
             master
-            and os.environ.get("OMNIXPU_XPU_RAM_STAGING", "1") != "0"
+            and os.environ.get("OMNIXPU_XPU_RAM_STAGING", "0") != "0"
         )
         self.qwen35_gdn_prefill_fp32_fix = (
             master

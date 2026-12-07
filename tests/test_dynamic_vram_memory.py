@@ -152,3 +152,160 @@ def test_registry_keeps_memory_accounting_independent_of_trim(
     ]
     assert mm.get_free_memory(xpu) == (1700 if accounting else 15900)
     assert (mm.load_models_gpu is not original_loader) is loader_wrapped
+
+
+def test_soft_empty_cache_flushes_xpu_host_cache(adapter):
+    events = []
+    device = [SimpleNamespace(type="xpu", index=0)]
+    mm = SimpleNamespace(
+        soft_empty_cache=lambda force=False: events.append(("soft", force)),
+        get_torch_device=lambda: device[0],
+    )
+    torch_mod = SimpleNamespace(
+        accelerator=SimpleNamespace(
+            empty_host_cache=lambda: events.append(("host_empty",))
+        )
+    )
+    assert adapter._patch_soft_empty_cache(mm, torch_mod) is True
+    assert adapter._patch_soft_empty_cache(mm, torch_mod) is False
+
+    mm.soft_empty_cache(True)
+    assert events == [("soft", True), ("host_empty",)]
+
+    events.clear()
+    device[0] = SimpleNamespace(type="cpu")
+    mm.soft_empty_cache()
+    assert events == [("soft", False)]
+
+
+def test_aimdo_vbar_lifecycle_clears_host_cache_and_resets_peak_on_switch(adapter):
+    events = []
+
+    class FakeVBAR:
+        def __init__(self, name, device=0):
+            self.name = name
+            self.device = device
+
+        def prioritize(self, clamp=None):
+            events.append(("prioritize", self.name, clamp))
+
+    fake_vbar_mod = SimpleNamespace(
+        ModelVBAR=FakeVBAR,
+        _release_native_cache=lambda dev: (events.append(("release_native", dev)) or False),
+    )
+    mm = SimpleNamespace(
+        unload_all_models=lambda: events.append(("unload_all",)),
+    )
+    torch_mod = SimpleNamespace(
+        xpu=SimpleNamespace(
+            synchronize=lambda dev: events.append(("sync", dev)),
+            empty_cache=lambda: events.append(("empty_cache",)),
+            reset_peak_memory_stats=lambda dev=None: events.append(("reset_peak", dev)),
+        ),
+        accelerator=SimpleNamespace(
+            empty_host_cache=lambda: events.append(("host_empty",))
+        ),
+    )
+
+    patched = adapter._patch_aimdo_vbar_lifecycle(mm, fake_vbar_mod, torch_mod)
+    assert patched == ["native_cache_host_trim", "vbar_prioritize_reset"]
+
+    vbar_a = FakeVBAR("H3", 0)
+    vbar_b = FakeVBAR("VAE", 0)
+
+    vbar_a.prioritize()
+    assert ("reset_peak", 0) in events
+    assert ("host_empty",) in events
+    events.clear()
+
+    # Re-prioritizing the same VBAR preserves its own peak_reserved estimate.
+    vbar_a.prioritize()
+    assert ("reset_peak", 0) not in events
+    assert ("host_empty",) in events
+    events.clear()
+
+    # Switching to a different VBAR resets cross-model peak stats first.
+    vbar_b.prioritize()
+    assert ("reset_peak", 0) in events
+    events.clear()
+
+    # Full unload clears tracking so the next prioritize resets again.
+    mm.unload_all_models()
+    assert ("reset_peak", None) in events
+    events.clear()
+    vbar_b.prioritize()
+    assert ("reset_peak", 0) in events
+    events.clear()
+
+    # _release_native_cache also flushes host cache (rate-limited).
+    assert fake_vbar_mod._release_native_cache(0) is False
+    assert ("host_empty",) in events
+    events.clear()
+    assert fake_vbar_mod._release_native_cache(0) is False
+    assert ("host_empty",) not in events
+
+
+def test_vbar_fault_suppresses_native_cache_trim_above_watermark(adapter):
+    events = []
+    page = 32 * 1024 ** 2
+
+    def fake_release(device):
+        events.append(("release_native", device))
+        return True
+
+    class FakeVBAR:
+        def __init__(self, watermark, nr_pages=625):
+            self.device = 0
+            self.base_addr = 0x1000_0000
+            self._wm = watermark
+            self._nr = nr_pages
+
+        def get_watermark(self):
+            return self._wm
+
+        def get_nr_pages(self):
+            return self._nr
+
+        def prioritize(self):
+            pass
+
+        def fault(self, alloc, size):
+            return fake_vbar_mod._release_native_cache(self.device)
+
+    fake_vbar_mod = SimpleNamespace(
+        ModelVBAR=FakeVBAR,
+        _release_native_cache=fake_release,
+    )
+    mm = SimpleNamespace(unload_all_models=lambda: None)
+    torch_mod = SimpleNamespace(
+        xpu=SimpleNamespace(
+            synchronize=lambda dev: None,
+            empty_cache=lambda: None,
+            reset_peak_memory_stats=lambda dev=None: None,
+        ),
+        accelerator=SimpleNamespace(empty_host_cache=lambda: None),
+    )
+
+    patched = adapter._patch_aimdo_vbar_lifecycle(mm, fake_vbar_mod, torch_mod)
+    assert "vbar_fault_watermark_guard" in patched
+
+    # Above active watermark: suppress empty_cache thrashing.
+    vbar = FakeVBAR(watermark=200, nr_pages=625)
+    assert vbar.fault(vbar.base_addr + 210 * page, page) is False
+    assert events == []
+
+    # Below active watermark: allow recovery.
+    assert vbar.fault(vbar.base_addr + 10 * page, page) is True
+    assert events == [("release_native", 0)]
+    events.clear()
+
+    # Watermark == 0 (completely evicted): allow recovery.
+    vbar._wm = 0
+    assert vbar.fault(vbar.base_addr + 10 * page, page) is True
+    assert events == [("release_native", 0)]
+    events.clear()
+
+    # Direct call outside fault() (e.g. host_buffer._prepare_xpu_copy) still runs.
+    assert fake_vbar_mod._release_native_cache(0) is True
+    assert events == [("release_native", 0)]
+

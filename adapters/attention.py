@@ -860,6 +860,8 @@ _CORE_PATCH_PROBES = (
      "weight prefetch cannot overlap with compute"),
     ("08-h3-prefetch-after-block", "comfy.ldm.minimax.model", "after_block",
      "H3 prefetch never submits: GPU submissions stay at zero while host read-ahead still runs"),
+    ("09-h3-fixed-vram-reuse-mapping", "comfy.model_patcher", "h3_fixed_vram",
+     "every hot layer keeps a duplicate anonymous copy of its weights in RAM under a fixed H3 budget"),
 )
 
 

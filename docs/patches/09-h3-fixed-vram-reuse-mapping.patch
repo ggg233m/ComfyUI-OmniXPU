@@ -1,0 +1,16 @@
+diff --git a/comfy/model_patcher.py b/comfy/model_patcher.py
+index dec4d8c47..523aeb297 100644
+--- a/comfy/model_patcher.py
++++ b/comfy/model_patcher.py
+@@ -1101,6 +1101,11 @@ class ModelPatcher:
+                         comfy.ops.disable_weight_init._zero_init_parameter(m, param)
+                     key = key_param_name_to_key(n, param)
+                     self.unpin_weight(key)
++                    if (getattr(self.model, "h3_fixed_vram", 0) and hasattr(m, "comfy_cast_weights")
++                            and key not in self.patches and key not in self.backup
++                            and param_value.device.type == "cpu"):
++                        # 恢复 CPU 原权重时复用文件映射，避免给热层另存一份匿名 RAM。
++                        self.backup[key] = collections.namedtuple("Dimension", ["weight", "inplace_update"])(param_value.detach(), False)
+                     self.patch_weight_to_device(key, device_to=device_to)
+                 if comfy.model_management.is_device_cuda(device_to):
+                     torch.cuda.synchronize()

@@ -42,6 +42,15 @@ _HOST_HEADROOM = 2 * 1024 * _MIB
 _logged = False
 
 
+def _empty_host_cache():
+    accelerator = getattr(torch, "accelerator", None)
+    empty_host = getattr(accelerator, "empty_host_cache", None)
+    if empty_host is None:
+        empty_host = getattr(getattr(torch, "_C", None), "_accelerator_emptyHostCache", None)
+    if callable(empty_host):
+        empty_host()
+
+
 class _MemoryRange(ctypes.Structure):
     _fields_ = [("address", ctypes.c_void_p), ("size", ctypes.c_size_t)]
 
@@ -168,6 +177,7 @@ class _BlockLookahead:
     def begin_forward(self):
         self.log_forward_counts()
         self.reclaim_bloated_cast_buffers()
+        _empty_host_cache()
         self.forward_index += 1
         self.vram_logged.clear()
         if self.log_vram:
@@ -459,11 +469,12 @@ def _install_scope(comfy_samplers, model_management, model_prefetch):
                 if offload_stream is not None:
                     # 拷贝流和回收逻辑使用同一个完成事件，避免再记录一次。
                     offload_stream.wait_event(done)
-                # 只保留一个等待释放的旧块，避免迟迟未完成的块占满显存。
+                # 只保留一个等待释放的旧块，避免迟迟未完成的块占满显存；
+                # 块循环结束 (module is None) 时同步解 pin 最后一块，避免跨步残留 pin_count。
                 release_retired(wait=True)
                 retiring_block = (done, block, modules)
                 queue[0] = None
-                release_retired()
+                release_retired(wait=(module is None))
         if not use_lookahead or not lookahead.consume(queue, device, module):
             result = original_queue_pop(queue, device, module, *args, **kwargs)
         else:
@@ -508,6 +519,7 @@ def _install_scope(comfy_samplers, model_management, model_prefetch):
                             model_prefetch.cleanup_prefetch_queues()
                     if lookahead is not None:
                         lookahead.release_buffers()
+                    _empty_host_cache()
             finally:
                 lookahead = lookahead_queue = None
                 h3_blocks = ()

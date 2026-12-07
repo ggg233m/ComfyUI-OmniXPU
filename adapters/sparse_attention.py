@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import textwrap
+from contextlib import nullcontext
 from functools import update_wrapper
 from pathlib import Path
 
@@ -516,7 +517,7 @@ def _h3_sliced_qkv_min_tokens() -> int:
     return 16384
 
 
-def _h3_sliced_qkv_group_heads() -> int:
+def _h3_sliced_qkv_group_heads(n: int = 0) -> int:
     raw = os.environ.get("OMNIXPU_H3_SLICED_QKV_HEADS", "").strip()
     if raw:
         try:
@@ -525,7 +526,104 @@ def _h3_sliced_qkv_group_heads() -> int:
                 return val
         except ValueError:
             pass
+    # At >=96k tokens (high-res Pass 2), 7 heads matches the kernel's hc=7 pass
+    # size and halves Q/K/V staging (1.23 -> 0.61 GiB) with zero extra passes.
+    if n >= 96000:
+        return 7
     return _H3_SPARSE_HEADS_PER_CALL
+
+
+def _chunked_h3_out_proj(out_proj, out):
+    """Row-chunk out_proj in-place into `out` when hidden < inner and seq is large.
+
+    Eliminates both the full output tensor (~1.23 GiB at 120k tokens) and the
+    full quantized input buffer (~820 MiB), hoisting CastBiasWeightContext once.
+    """
+    import torch
+    import torch.nn.functional as F
+    import comfy.model_management as mm
+    import comfy.model_prefetch as mp
+    import comfy.ops as ops
+    import comfy.quant_ops as quant_ops
+
+    n, inner = int(out.shape[0]), int(out.shape[1])
+    if (
+        n < 65536
+        or out.device.type != "xpu"
+        or not out.is_contiguous()
+        or out.requires_grad
+        or torch.is_grad_enabled()
+        or mm.in_training
+    ):
+        return out_proj(out)
+
+    combined_cls = getattr(ops, "CombinedLinear", ())
+    w_param = getattr(out_proj, "weight", None)
+    if (
+        w_param is None
+        or isinstance(out_proj, combined_cls)
+        or getattr(out_proj, "comfy_force_forward", False)
+        or getattr(out_proj, "pre_quant_scale", None) is not None
+        or getattr(out_proj, "input_scale", None) is not None
+    ):
+        return out_proj(out)
+
+    hidden = int(w_param.shape[0])
+    if hidden <= 0 or hidden >= inner:
+        return out_proj(out)
+
+    qtensor_cls = quant_ops.QuantizedTensor
+    use_quant = (
+        getattr(out_proj, "layout_type", None) is not None
+        and not getattr(out_proj, "_full_precision_mm", False)
+        and not getattr(out_proj, "comfy_force_cast_weights", False)
+        and len(getattr(out_proj, "weight_function", ())) == 0
+        and len(getattr(out_proj, "bias_function", ())) == 0
+    )
+    quantize_input = quant_ops.QUANT_ALGOS.get(
+        getattr(out_proj, "quant_format", None), {}
+    ).get("quantize_input", True)
+    if use_quant and quantize_input:
+        return out_proj(out)
+
+    woq = use_quant and not quantize_input and isinstance(w_param, qtensor_cls)
+    if not hasattr(out_proj, "weight_function"):
+        ctx = nullcontext((out_proj.weight, out_proj.bias))
+    elif woq:
+        ctx = ops.CastBiasWeightContext(
+            out_proj,
+            input=None,
+            dtype=w_param.dtype,
+            device=out.device,
+            bias_dtype=out.dtype,
+            offloadable=True,
+            compute_dtype=out.dtype,
+            want_requant=True,
+        )
+    else:
+        ctx = ops.CastBiasWeightContext(
+            out_proj,
+            out,
+            offloadable=True,
+            compute_dtype=out.dtype,
+            want_requant=False,
+        )
+
+    ops.run_every_op()
+    chunk_rows = 16384
+    with mp.pause_malloc_graph():
+        with ctx as (w, b):
+            if woq:
+                w = w.to(dtype=out.dtype)
+            elif getattr(out_proj, "_full_precision_mm", False) and isinstance(w, qtensor_cls):
+                w = w.dequantize()
+            flat = out.view(-1)
+            for start in range(0, n, chunk_rows):
+                stop = min(start + chunk_rows, n)
+                y_chunk = F.linear(out[start:stop], w, b)
+                flat[start * hidden : stop * hidden].view(stop - start, hidden).copy_(y_chunk)
+                del y_chunk
+            return flat[: n * hidden].view(n, hidden)
 
 
 def _slice_row_scale(scale, r0: int, r1: int):
@@ -679,7 +777,7 @@ def xpu_h3_sliced_qkv_attention(
     dtype = x_peek.dtype
     scale_f = float(head_dim) ** -0.5
     head_chunk = _sol_head_chunk(n, sliced=True)
-    group_heads = min(heads, _h3_sliced_qkv_group_heads())
+    group_heads = min(heads, _h3_sliced_qkv_group_heads(n))
     rot = rope_freqs.shape[-3] * 2 if rope_freqs is not None else 0
     if sparse:
         params = (
@@ -828,7 +926,7 @@ def xpu_h3_sliced_qkv_attention(
             )
 
     out = out.view(n, inner)
-    return attn.out_proj(out)
+    return _chunked_h3_out_proj(attn.out_proj, out)
 
 
 def xpu_h3_attention(attn, x, rope_freqs, tau, topk_ratio,

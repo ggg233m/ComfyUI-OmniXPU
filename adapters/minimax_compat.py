@@ -2,6 +2,8 @@
 
 import functools
 import logging
+import os
+from contextlib import nullcontext
 
 log = logging.getLogger("ComfyUI-OmniXPU")
 
@@ -15,6 +17,28 @@ _MOD_ROW_MARKER = "_omnixpu_minimax_mod_row_compat"
 _PACK_MARKER = "_omnixpu_minimax_embed_pack_compat"
 _SLICED_QKV_RUN_BLOCKS_MARKER = "_omnixpu_minimax_sliced_qkv_run_blocks"
 _SLICED_DENSE_ATTN_MARKER = "_omnixpu_minimax_sliced_dense_attn"
+_CHUNKED_MLP_MARKER = "_omnixpu_minimax_chunked_mlp"
+_KJ_CHUNKED_MLP_MARKER = "_omnixpu_kj_chunked_mlp"
+_H3_MLP_MIN_ACTIVATION_BYTES = 1024 ** 3
+_H3_MLP_DEFAULT_CHUNK_MIB = 512
+_H3_MLP_ROW_ALIGNMENT = 1024
+_DISABLED_ENV = ("", "0", "false", "no", "off")
+
+
+def _use_h3_chunked_mlp() -> bool:
+    return os.environ.get("OMNIXPU_H3_CHUNKED_MLP", "1").strip().lower() not in _DISABLED_ENV
+
+
+def _h3_mlp_chunk_bytes() -> int:
+    raw = os.environ.get("OMNIXPU_H3_MLP_CHUNK_MIB", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 64:
+                return val * (1024 ** 2)
+        except ValueError:
+            pass
+    return _H3_MLP_DEFAULT_CHUNK_MIB * (1024 ** 2)
 
 
 def apply():
@@ -174,6 +198,40 @@ def apply():
     except Exception as exc:
         log.warning("[OmniXPU] TE-Speed safe CPU caching adapter skipped: %s", exc)
 
+    _kj_mlp_patched = [False]
+    _run_chunked_mlp_ref = [None]
+
+    def _patch_kj_chunked_mlp():
+        if _kj_mlp_patched[0] or _run_chunked_mlp_ref[0] is None:
+            return
+        import sys
+        import types
+
+        for mod in list(sys.modules.values()):
+            if not isinstance(mod, types.ModuleType):
+                continue
+            ns = getattr(mod, "__dict__", None)
+            if not isinstance(ns, dict):
+                continue
+            orig_kj = ns.get("minimax_mlp_chunked_forward")
+            if callable(orig_kj) and ns.get("MiniMaxChunkFeedForward") is not None:
+                if getattr(orig_kj, _KJ_CHUNKED_MLP_MARKER, False):
+                    _kj_mlp_patched[0] = True
+                    return
+
+                @functools.wraps(orig_kj)
+                def _wrapped_kj_mlp_chunked(self_mod, x):
+                    return _run_chunked_mlp_ref[0](self_mod, x, orig_kj)
+
+                setattr(_wrapped_kj_mlp_chunked, _KJ_CHUNKED_MLP_MARKER, True)
+                mod.minimax_mlp_chunked_forward = _wrapped_kj_mlp_chunked
+                _kj_mlp_patched[0] = True
+                log.info(
+                    "[OmniXPU] MiniMax H3 KJNodes chunked MLP hoisted to single cast per block "
+                    "(disable with OMNIXPU_H3_CHUNKED_MLP=0)"
+                )
+                return
+
     # 4. Head-group sliced QKV for MiniMax H3 dense DiT blocks (eliminates 4.75 GiB full QKV allocation)
     try:
         import comfy.ldm.minimax.model as mmm
@@ -201,6 +259,7 @@ def apply():
 
             @functools.wraps(orig_run_blocks)
             def _run_blocks_with_sliced_dense(self, h, t_emb, mod_segments, layout, transformer_options):
+                _patch_kj_chunked_mlp()
                 if not _use_h3_sliced_qkv() or getattr(h.device, "type", None) != "xpu":
                     return orig_run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
                 # Note: temporary instance-level attn_mod.forward swap is not thread-safe
@@ -231,5 +290,202 @@ def apply():
             log.info("[OmniXPU] MiniMax H3 head-group sliced QKV dense hook applied (disable with OMNIXPU_H3_SLICED_QKV=0)")
     except Exception as exc:
         log.warning("[OmniXPU] MiniMax H3 sliced QKV dense hook skipped: %s", exc)
+
+    # 5. Token-chunked MLP for MiniMax H3 blocks (eliminates ~6-9 GiB full fc1+swiglu activation peak
+    # and hoists CastBiasWeightContext once per block instead of re-casting LoRA weights per chunk)
+    try:
+        import torch
+        import torch.nn.functional as F
+        import comfy.ldm.minimax.model as mmm
+        import comfy.model_management as mm
+        import comfy.model_prefetch as mp
+        import comfy.ops as ops
+        import comfy.quant_ops as quant_ops
+
+        mlp_cls = getattr(mmm, "MLP", None)
+        orig_mlp_forward = getattr(mlp_cls, "forward", None) if mlp_cls is not None else None
+        if orig_mlp_forward is not None and not getattr(orig_mlp_forward, _CHUNKED_MLP_MARKER, False):
+            chunked_mlp_logged = [False]
+            fused_swiglu_bf16 = None
+            try:
+                from omni_xpu_kernel import int8 as _oi8
+                _native = _oi8._get_native() if hasattr(_oi8, "_get_native") else None
+                fused_swiglu_bf16 = getattr(_native, "fused_silu_mul_exact_bf16", None)
+            except Exception:
+                fused_swiglu_bf16 = None
+
+            def _linear_ctx(linear, x, weight_only_quant):
+                if not hasattr(linear, "weight_function"):
+                    return nullcontext((linear.weight, linear.bias))
+                if weight_only_quant:
+                    return ops.CastBiasWeightContext(
+                        linear,
+                        input=None,
+                        dtype=linear.weight.dtype,
+                        device=x.device,
+                        bias_dtype=x.dtype,
+                        offloadable=True,
+                        compute_dtype=x.dtype,
+                        want_requant=True,
+                    )
+                return ops.CastBiasWeightContext(
+                    linear,
+                    x,
+                    offloadable=True,
+                    compute_dtype=x.dtype,
+                    want_requant=False,
+                )
+
+            def _run_chunked_mlp(self, x, fallback):
+                if (
+                    not _use_h3_chunked_mlp()
+                    or not isinstance(x, torch.Tensor)
+                    or x.device.type != "xpu"
+                    or x.ndim != 2
+                    or x.shape[0] <= 0
+                    or x.requires_grad
+                    or mm.in_training
+                ):
+                    return fallback(self, x)
+
+                fc1 = self.fc1
+                fc2 = self.fc2
+                combined_cls = getattr(ops, "CombinedLinear", ())
+                if (
+                    isinstance(fc1, combined_cls)
+                    or isinstance(fc2, combined_cls)
+                    or getattr(fc1, "comfy_force_forward", False)
+                    or getattr(fc2, "comfy_force_forward", False)
+                    or getattr(fc1, "pre_quant_scale", None) is not None
+                    or getattr(fc2, "pre_quant_scale", None) is not None
+                    or getattr(fc1, "input_scale", None) is not None
+                    or getattr(fc2, "input_scale", None) is not None
+                ):
+                    return fallback(self, x)
+
+                w1_param = getattr(fc1, "weight", None)
+                w2_param = getattr(fc2, "weight", None)
+                if w1_param is None or w2_param is None:
+                    return fallback(self, x)
+
+                # Nesting two CastBiasWeightContexts is safe when both modules
+                # share a prefetched block unit (non-overlapping VBAR/cast slots)
+                # or are already resident on-device without VBAR offload.
+                both_prefetched = hasattr(fc1, "_prefetch") and hasattr(fc2, "_prefetch")
+                both_resident = (
+                    not hasattr(fc1, "_v")
+                    and not hasattr(fc2, "_v")
+                    and w1_param.device == x.device
+                    and w2_param.device == x.device
+                )
+                if not (both_prefetched or both_resident):
+                    return fallback(self, x)
+
+                rows = x.shape[0]
+                fc1_out = w1_param.shape[0]
+                row_bytes = fc1_out * x.element_size()
+                if rows * row_bytes <= _H3_MLP_MIN_ACTIVATION_BYTES:
+                    return fallback(self, x)
+
+                raw_rows = max(1, _h3_mlp_chunk_bytes() // row_bytes)
+                chunk_rows = (
+                    (raw_rows // _H3_MLP_ROW_ALIGNMENT) * _H3_MLP_ROW_ALIGNMENT
+                    if raw_rows >= _H3_MLP_ROW_ALIGNMENT
+                    else raw_rows
+                )
+                if rows <= chunk_rows:
+                    return fallback(self, x)
+
+                qtensor_cls = quant_ops.QuantizedTensor
+                fc1_use_quant = (
+                    getattr(fc1, "layout_type", None) is not None
+                    and not getattr(fc1, "_full_precision_mm", False)
+                    and not getattr(fc1, "comfy_force_cast_weights", False)
+                    and len(getattr(fc1, "weight_function", ())) == 0
+                    and len(getattr(fc1, "bias_function", ())) == 0
+                )
+                fc1_quantize_input = quant_ops.QUANT_ALGOS.get(
+                    getattr(fc1, "quant_format", None), {}
+                ).get("quantize_input", True)
+                if fc1_use_quant and fc1_quantize_input:
+                    return fallback(self, x)
+
+                fc1_woq = fc1_use_quant and not fc1_quantize_input and isinstance(w1_param, qtensor_cls)
+                fc2_fused = (
+                    isinstance(w2_param, qtensor_cls)
+                    and not getattr(fc2, "_full_precision_mm", False)
+                    and not getattr(fc2, "comfy_force_cast_weights", False)
+                    and len(getattr(fc2, "weight_function", ())) == 0
+                    and len(getattr(fc2, "bias_function", ())) == 0
+                )
+
+                # Overwrite the normed temporary `x` in place when dimensions match,
+                # matching DiTBlock/RefinerBlock ownership and saving ~1.2 GiB at 120k tokens.
+                in_place = not torch.is_grad_enabled() and x.shape[1] == w2_param.shape[0]
+
+                ops.run_every_op()
+                with mp.pause_malloc_graph():
+                    with _linear_ctx(fc1, x, fc1_woq) as (w1, b1), _linear_ctx(fc2, x, fc2_fused) as (w2, b2):
+                        if fc1_woq:
+                            w1 = w1.to(dtype=x.dtype)
+                        elif getattr(fc1, "_full_precision_mm", False) and isinstance(w1, qtensor_cls):
+                            w1 = w1.dequantize()
+                        if fc2_fused:
+                            w2 = w2.to(dtype=x.dtype)
+                        elif getattr(fc2, "_full_precision_mm", False) and isinstance(w2, qtensor_cls):
+                            w2 = w2.dequantize()
+
+                        use_fused_swiglu = (
+                            fused_swiglu_bf16 is not None
+                            and x.dtype == torch.bfloat16
+                            and fc1_out % 2 == 0
+                        )
+                        out = x if in_place else torch.empty((rows, w2_param.shape[0]), dtype=x.dtype, device=x.device)
+                        for start in range(0, rows, chunk_rows):
+                            stop = min(start + chunk_rows, rows)
+                            x_chunk = x[start:stop]
+                            if not x_chunk.is_contiguous():
+                                x_chunk = x_chunk.contiguous()
+                            h_chunk = F.linear(x_chunk, w1, b1)
+                            del x_chunk
+                            # Release h_chunk (2*ffn) immediately after SwiGLU before fc2
+                            # allocates quantized input and output buffers.
+                            if use_fused_swiglu and h_chunk.is_contiguous():
+                                gate, up = h_chunk.chunk(2, dim=-1)
+                                act_chunk = fused_swiglu_bf16(gate, up)
+                                del gate, up, h_chunk
+                            else:
+                                act_chunk = ops._eager_input_act(h_chunk, "swiglu")
+                                del h_chunk
+                            y_chunk = F.linear(act_chunk, w2, b2)
+                            del act_chunk
+                            out[start:stop].copy_(y_chunk)
+                            del y_chunk
+
+                if not chunked_mlp_logged[0]:
+                    chunked_mlp_logged[0] = True
+                    log.info(
+                        "[OmniXPU] H3 chunked MLP: rows=%d hidden=%d ffn=%d chunk_rows=%d in_place=%s fused_swiglu=%s",
+                        rows,
+                        x.shape[1],
+                        fc1_out // 2,
+                        chunk_rows,
+                        in_place,
+                        use_fused_swiglu,
+                    )
+                return out
+
+            _run_chunked_mlp_ref[0] = _run_chunked_mlp
+
+            @functools.wraps(orig_mlp_forward)
+            def _chunked_mlp_forward(self, x):
+                return _run_chunked_mlp(self, x, orig_mlp_forward)
+
+            setattr(_chunked_mlp_forward, _CHUNKED_MLP_MARKER, True)
+            mlp_cls.forward = _chunked_mlp_forward
+            _patch_kj_chunked_mlp()
+            log.info("[OmniXPU] MiniMax H3 token-chunked MLP hook applied (disable with OMNIXPU_H3_CHUNKED_MLP=0)")
+    except Exception as exc:
+        log.warning("[OmniXPU] MiniMax H3 token-chunked MLP hook skipped: %s", exc)
 
     return True, None

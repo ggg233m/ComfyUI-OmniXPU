@@ -6,6 +6,9 @@ import functools
 import logging
 import os
 import sys
+import threading
+import time
+import weakref
 from contextlib import nullcontext
 
 try:
@@ -18,6 +21,162 @@ log = logging.getLogger("ComfyUI-OmniXPU")
 
 _PATCH_MARKER = "__omnixpu_dynamic_vram_boundary_original__"
 _FREE_MEMORY_MARKER = "__omnixpu_xpu_free_memory_original__"
+_HOST_CACHE_MARKER = "__omnixpu_xpu_host_cache_original__"
+_UNLOAD_ALL_MARKER = "__omnixpu_xpu_unload_all_original__"
+_VBAR_PRIORITIZE_MARKER = "__omnixpu_vbar_prioritize_original__"
+_VBAR_FAULT_MARKER = "__omnixpu_vbar_fault_original__"
+_RELEASE_NATIVE_CACHE_MARKER = "__omnixpu_release_native_cache_original__"
+_HOST_CACHE_TRIM_INTERVAL_SECONDS = 2.0
+_VBAR_PAGE_SIZE = 32 * 1024 ** 2
+
+
+def _empty_host_cache(torch_module):
+    """Release unoccupied XPUCachingHostAllocator blocks back to WDDM Shared GPU memory."""
+    accelerator = getattr(torch_module, "accelerator", None)
+    empty_host = getattr(accelerator, "empty_host_cache", None)
+    if empty_host is None:
+        empty_host = getattr(
+            getattr(torch_module, "_C", None), "_accelerator_emptyHostCache", None
+        )
+    if callable(empty_host):
+        empty_host()
+        return True
+    return False
+
+
+def _patch_soft_empty_cache(model_management, torch_module):
+    """Flush PyTorch XPU's host staging cache alongside device cache clears.
+
+    Non-blocking H2D copies from pageable CPU tensors allocate sycl::malloc_host
+    staging blocks in XPUCachingHostAllocator, which Windows accounts under WDDM
+    Shared GPU memory (nonlocal_usage). torch.xpu.empty_cache() leaves those
+    blocks cached forever, causing AIMDO's WDDM budget check to see a permanent
+    non-local deficit and evict the active VBAR working set.
+    """
+    original = getattr(model_management, "soft_empty_cache", None)
+    if original is None or hasattr(original, _HOST_CACHE_MARKER):
+        return False
+
+    @functools.wraps(original)
+    def soft_empty_cache(*args, **kwargs):
+        result = original(*args, **kwargs)
+        device = model_management.get_torch_device()
+        if getattr(device, "type", None) == "xpu":
+            _empty_host_cache(torch_module)
+        return result
+
+    setattr(soft_empty_cache, _HOST_CACHE_MARKER, original)
+    model_management.soft_empty_cache = soft_empty_cache
+    return True
+
+
+def _patch_aimdo_vbar_lifecycle(model_management, model_vbar, torch_module):
+    """Keep WDDM Shared GPU memory and cross-model peak stats clean for AIMDO VBARs."""
+    patched = []
+    if model_vbar is None:
+        return patched
+
+    last_vbar_by_device = {}
+
+    original_unload_all = getattr(model_management, "unload_all_models", None)
+    if original_unload_all is not None and not hasattr(original_unload_all, _UNLOAD_ALL_MARKER):
+        @functools.wraps(original_unload_all)
+        def unload_all_models(*args, **kwargs):
+            result = original_unload_all(*args, **kwargs)
+            last_vbar_by_device.clear()
+            reset_peak = getattr(getattr(torch_module, "xpu", None), "reset_peak_memory_stats", None)
+            if callable(reset_peak):
+                reset_peak()
+            return result
+
+        setattr(unload_all_models, _UNLOAD_ALL_MARKER, original_unload_all)
+        model_management.unload_all_models = unload_all_models
+
+    original_release = getattr(model_vbar, "_release_native_cache", None)
+    fault_state = threading.local()
+    if callable(original_release) and not hasattr(original_release, _RELEASE_NATIVE_CACHE_MARKER):
+        last_host_trim = [0.0]
+
+        @functools.wraps(original_release)
+        def release_native_cache(device):
+            if getattr(fault_state, "suppress_native_cache_trim", False):
+                return False
+            released = original_release(device)
+            now = time.monotonic()
+            if now - last_host_trim[0] >= _HOST_CACHE_TRIM_INTERVAL_SECONDS:
+                last_host_trim[0] = now
+                try:
+                    _empty_host_cache(torch_module)
+                finally:
+                    last_host_trim[0] = time.monotonic()
+            return released
+
+        setattr(release_native_cache, _RELEASE_NATIVE_CACHE_MARKER, original_release)
+        model_vbar._release_native_cache = release_native_cache
+        patched.append("native_cache_host_trim")
+
+    vbar_cls = getattr(model_vbar, "ModelVBAR", None)
+    original_fault = getattr(vbar_cls, "fault", None)
+    if (
+        sys.platform == "win32"
+        and callable(original_fault)
+        and not hasattr(original_fault, _VBAR_FAULT_MARKER)
+    ):
+        @functools.wraps(original_fault)
+        def fault(self, alloc, size):
+            # Mirror Linux's watermark exclusion (model_vbar.py): when an
+            # above-watermark streaming weight misses VBAR, do not flush
+            # PyTorch's reusable activation cache every 2s only for the next
+            # op to reallocate it and evict VBAR right back down.
+            suppress = False
+            get_wm = getattr(self, "get_watermark", None)
+            get_nr = getattr(self, "get_nr_pages", None)
+            base_addr = getattr(self, "base_addr", None)
+            if callable(get_wm) and callable(get_nr) and base_addr is not None:
+                wm = int(get_wm())
+                nr_pages = int(get_nr())
+                offset = alloc - base_addr
+                suppress = (0 < wm < nr_pages) and (offset + size > wm * _VBAR_PAGE_SIZE)
+            prev = getattr(fault_state, "suppress_native_cache_trim", False)
+            fault_state.suppress_native_cache_trim = suppress
+            try:
+                return original_fault(self, alloc, size)
+            finally:
+                fault_state.suppress_native_cache_trim = prev
+
+        setattr(fault, _VBAR_FAULT_MARKER, original_fault)
+        vbar_cls.fault = fault
+        patched.append("vbar_fault_watermark_guard")
+
+    original_prioritize = getattr(vbar_cls, "prioritize", None)
+    if callable(original_prioritize) and not hasattr(original_prioritize, _VBAR_PRIORITIZE_MARKER):
+        @functools.wraps(original_prioritize)
+        def prioritize(self, *args, **kwargs):
+            device = getattr(self, "device", None)
+            xpu = getattr(torch_module, "xpu", None)
+            sync = getattr(xpu, "synchronize", None)
+            if callable(sync) and device is not None:
+                sync(device)
+            _empty_host_cache(torch_module)
+            last_ref = last_vbar_by_device.get(device)
+            if last_ref is None or last_ref() is not self:
+                empty_cache = getattr(xpu, "empty_cache", None)
+                if callable(empty_cache):
+                    empty_cache()
+                reset_peak = getattr(xpu, "reset_peak_memory_stats", None)
+                if callable(reset_peak) and device is not None:
+                    reset_peak(device)
+                try:
+                    last_vbar_by_device[device] = weakref.ref(self)
+                except TypeError:
+                    last_vbar_by_device.pop(device, None)
+            return original_prioritize(self, *args, **kwargs)
+
+        setattr(prioritize, _VBAR_PRIORITIZE_MARKER, original_prioritize)
+        vbar_cls.prioritize = prioritize
+        patched.append("vbar_prioritize_reset")
+
+    return patched
 
 
 def _patch_free_memory(model_management, torch_module):
@@ -246,15 +405,24 @@ def apply():
     if hasattr(torch.xpu, "mem_get_info"):
         _patch_free_memory(comfy.model_management, torch)
         patched_memory = True
+    patched_host_cache = _patch_soft_empty_cache(comfy.model_management, torch)
+    vbar_hooks = _patch_aimdo_vbar_lifecycle(
+        comfy.model_management, _aimdo_model_vbar, torch
+    )
     if os.environ.get("OMNIXPU_DYNAMIC_VRAM_BOUNDARY_TRIM", "1") != "0":
         _patch_model_loader(comfy.model_management)
         trim = "boundary reclaim enabled"
     else:
         trim = "boundary reclaim disabled"
-    return True, (
-        ("Windows XPU physical-memory budget" if patched_memory else "no mem_get_info")
-        + "; " + trim
-    )
+    parts = [
+        "Windows XPU physical-memory budget" if patched_memory else "no mem_get_info",
+        trim,
+    ]
+    if patched_host_cache:
+        parts.append("host cache clear")
+    if vbar_hooks:
+        parts.extend(vbar_hooks)
+    return True, "; ".join(parts)
 
 
 __all__ = ["apply"]
