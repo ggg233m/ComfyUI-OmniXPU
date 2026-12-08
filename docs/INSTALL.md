@@ -1,5 +1,12 @@
 # ComfyUI on Intel Arc A770 — installation and tuning notes
 
+> **These notes can go stale. The code is authoritative.** The patch list,
+> environment variables and measured timings below describe one working setup.
+> If a variable name, default or patch line number disagrees with the source,
+> the source is right - see `docs/patches/` for the exact diffs and `config.py`
+> for the current defaults. Re-measure §6b on your own hardware before relying
+> on those numbers.
+
 This is the distribution guide for the two custom nodes plus the ComfyUI core
 patches used on this machine. Everything here is measured on an Arc A770 (DG2,
 16 GB) running Windows with `torch 2.15.0+xpu`.
@@ -345,6 +352,16 @@ partial load. This is inherent to the model size, not a regression.
 ---
 
 ## 7. Verification
+
+If a run is slower than the numbers in §6b, or a model or kernel will not load,
+`docs/TROUBLESHOOTING.md` walks the same symptoms from counter to cause -
+paging versus a slow kernel, watermark spam, the 2.7 s first-call stall, and the
+tree-loading traps.
+
+`docs/SPARSE_ATTENTION_NOTES.md` records what the sparse attention kernel costs
+and why: where the GPU time goes, six optimisation attempts that regressed and
+the reason they could not have helped, and the routing rules whose absence
+produces blurry output rather than an error.
 
 After starting ComfyUI, check:
 
