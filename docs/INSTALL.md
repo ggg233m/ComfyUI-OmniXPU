@@ -90,7 +90,7 @@ The patches were generated against **v0.47.0** and contain only additions -
 no upstream code is removed. Total diff: **+87 / -11 lines** across seven files.
 
 Applying them to a **newer** ComfyUI may fail on context; each patch is small
-enough to port by hand. Applying them to **v0.44.2** will fail on all five,
+enough to port by hand. Applying them to **v0.44.2** will fail on every one,
 because upstream rewrote the surrounding code between those releases.
 
 | Patch | Size | Lines | What to port if it fails |
@@ -174,6 +174,10 @@ Set them in your launcher `.bat` before starting ComfyUI.
 | `COMFY_H3_FIXED_VRAM_GIB` | `0` (off) | Fixed weight budget for MiniMax-H3; remaining weights stream from CPU. XPU only. |
 | `COMFY_TE_COMPUTE_DTYPE` | `float32` | Text-encoder compute precision. `bfloat16` roughly halves the peak. **Spell it out** - `bf16` silently falls back to float32. |
 | `OMNIXPU_H3_SLICED_QKV` | `1` (on) | Project Q/K/V one head group at a time. Saves ~4.2 GiB peak at 118k tokens. |
+| `OMNIXPU_H3_CHUNKED_MLP` | `1` (on) | Walk the H3 MLP in token chunks so the 2×ffn activation never exists whole. Also hoists the weight cast to once per block. |
+| `OMNIXPU_H3_MLP_CHUNK_MIB` | `512` | Bytes of activation per MLP chunk; floored at 64 and aligned to 1024 rows |
+| `OMNIXPU_H3_PRE_SAMPLE_TRIM` | `1` (on) | Before the first H3 forward, evict inactive VBARs and trim H3's tail so pass 2 fits in local VRAM. `0` disables. |
+| `OMNIXPU_XPU_RAM_STAGING` | `0` (off) | Stage weights in pinned host memory. On by default in older builds; it inflates the working set enough to page on a 32 GB machine. |
 
 Suggested values for a 16 GB card running a 32B GGUF encoder:
 
@@ -224,9 +228,9 @@ compute. The limit is activation space, not PCIe.
 | `OMNIXPU_H3_SAMPLING_PREFETCH` | `1` (on) | Block lookahead prefetch |
 | `OMNIXPU_H3_LOOKAHEAD` | `0` (off) | Enable the two-stream block prefetch (needs patch ⑧) |
 | `OMNIXPU_H3_ACTIVATION_HEADROOM_MIB` | `512` | VRAM to leave for the current block's activations; valid 128-512, lower prefetches harder |
-| `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` | Submit the next block after the current one is queued (needs patch ⑧) |
-| `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` (on) | Prefetch behind the current block |
+| `OMNIXPU_H3_PREFETCH_AFTER_COMPUTE` | `1` (on) | Submit the next block after the current one is queued (needs patch ⑧) |
 | `OMNIXPU_H3_EVENT_RELEASE` | `0` (off) | Release events eagerly |
+| `OMNIXPU_H3_CAST_RECLAIM_MIB` | `128` | Release cast buffers above this size at a forward boundary; `0` disables |
 
 ### 5.4 GGUF
 
@@ -276,25 +280,49 @@ reference video, `sol-attn` at `tau=1.2`, `sink_conditioning=exact_kv_precise`,
 
 ### Per-step timings
 
-| Pass | Tokens | Steps | Sparse steps | Dense steps | Wall clock |
+| Pass | Tokens | Steps | Sparse steps | Dense step | Wall clock |
 |---|---:|---:|---|---|---:|
-| Pass 1 | 81,724 | 5 | 111-126 s | 292-312 s | 15:36 |
-| Pass 2 | 118,576 | 4 | 251-258 s | 620 s | 23:08 |
+| Pass 1 | 83,114 | 5 | 120-133 s | 170 s | 17:24 |
+| Pass 2 | 119,966 | 4 | 226-241 s | 614 s | 21:47 |
 
-Both passes in one prompt: **52:08**, no OOM.
+Both passes in one prompt: **50:21**, no OOM.
+
+The numbers above are with the chunked MLP, fused SwiGLU, sliced QKV and the
+pre-sample trim all enabled. Earlier runs of the same workflow, before pass 2
+learned to evict the previous pass's VBAR, took 52:08; the regression that
+motivated the trim was worse still, at 517-650 s per pass-2 step once activations
+started paging over PCIe.
 
 The dense steps are the ones outside the `start_percent`/`end_percent` window.
 With `shift_video=6.0` the window maps to `sigma_end=0.400` at
 `end_percent=0.9`, so a final step at `sigma=0.167` runs dense by design - that
-is the 620 s entry. Raise `end_percent` to 0.98 if you want it sparse instead.
+is the 614 s entry. Raise `end_percent` to 0.98 if you want it sparse instead.
 
 ### What the sparse path buys
 
 ```
-dense  292-312 s/step   (81,724 tokens)
-sparse 111-126 s/step
-       -> ~2.6x
+dense  170 s/step   (83,114 tokens)
+sparse 120-133 s/step
+       -> ~1.3-1.4x on pass 1
 ```
+
+The gap narrows as the sequence grows: at 119,966 tokens pass 2 spends 614 s on
+its dense step against 226-241 s on the sparse ones, because attention is a
+larger share of the block and the sparse window covers fewer of it.
+
+### Why pass 2 needed its own trim
+
+Entering pass 2 used to leave the previous pass's high-watermark H3 VBAR plus the
+VAE's VBAR resident, so pass 2's larger activation pool pushed 0.8-2 GiB into
+WDDM Shared memory and paged over PCIe every step. The symptom is a Copy engine
+pinned at 95-165% with the compute engine still at ~100%, and a per-step time
+that doubles. `OMNIXPU_H3_PRE_SAMPLE_TRIM` frees every non-H3 VBAR on the device
+- including the VAE, which is no longer in `current_loaded_models` by then and so
+was missed by the older scan - and trims H3's own tail from the larger of AIMDO's
+deficit, the DXGI local/nonlocal reading, and physical free space.
+
+Measured on the same workflow: 2,050 MiB of Shared memory and 253-641 s/step
+before, 144 MiB and 226-614 s/step after.
 
 ### Encoder residency
 
