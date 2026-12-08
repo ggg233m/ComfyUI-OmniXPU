@@ -13,9 +13,14 @@ desktop.ini
 *.rej
 *.old
 
-# sol_attn_dg2 build products: the sources are tracked, the binaries are
-# rebuilt per machine with sol_attn_dg2/build_v2.bat
-sol_attn_dg2/*.pyd
+# sol_attn_dg2 build products. The DG2 kernel ships prebuilt so a clone works
+# without oneAPI; rebuild it with sol_attn_dg2/build_v2.bat after a torch change.
+# It binds to the torch ABI it was compiled against, but a stale copy only fails
+# to load, and the adapter falls back to plain attention.
 sol_attn_dg2/*.lib
 sol_attn_dg2/*.exp
 sol_attn_dg2/*.obj
+
+# *.py[cod] earlier in this file matches .pyd as well, and git honours the last
+# matching rule, so the shipped kernel needs an explicit un-ignore down here.
+!sol_attn_dg2/sol_sparse_dg2_v2.pyd
