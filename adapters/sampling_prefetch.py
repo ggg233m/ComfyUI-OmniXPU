@@ -29,6 +29,13 @@ import torch
 
 from .cast_buffer_lifetime import _release_module as _release_cast_alias
 
+try:
+    from comfy_aimdo import control as _aimdo_control
+    from comfy_aimdo import model_vbar as _aimdo_model_vbar
+except ImportError:
+    _aimdo_control = None
+    _aimdo_model_vbar = None
+
 log = logging.getLogger("ComfyUI-OmniXPU")
 
 _PATCH_MARKER = "_omnixpu_sampling_prefetch_patched"
@@ -39,6 +46,10 @@ _HOST_LIMIT = 512 * _MIB
 _DEFAULT_ACTIVATION_HEADROOM_MIB = 512
 _DEFAULT_CAST_RECLAIM_MIB = 128
 _HOST_HEADROOM = 2 * 1024 * _MIB
+_PRE_SAMPLE_SLOT_CUSHION = 1024 * _MIB
+_PRE_SAMPLE_PHYS_CUSHION = 1280 * _MIB
+_STEP_DEFICIT_RECOVER_THRESHOLD = 384 * _MIB
+_STEP_NONLOCAL_RECOVER_THRESHOLD = 256 * _MIB
 _logged = False
 
 
@@ -365,6 +376,257 @@ def _is_minimax_h3(model_patcher):
     return type(model).__name__ == "MiniMaxH3"
 
 
+def _estimate_h3_peak_reserved(h3_model, transformer_options):
+    layout = transformer_options.get("minimax_h3_layout") if isinstance(transformer_options, dict) else None
+    seq_len = int(getattr(layout, "seq_len", 0) or 0)
+    if seq_len <= 0:
+        return 0
+    dm = getattr(h3_model, "diffusion_model", None)
+    hidden = int(getattr(dm, "hidden_size", 5376) or 5376)
+    x_bytes = seq_len * hidden * 2
+    # Measured A770 peaks with chunked MLP + sliced QKV:
+    # 83,114 tokens (852 MiB x) -> ~4.1 GiB resv; 119,966 tokens (1,230 MiB x) -> 5.74 GiB resv.
+    return int(x_bytes * 4.8) + 256 * _MIB
+
+
+class _DXGIGUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _DXGIVideoMemoryInfo(ctypes.Structure):
+    _fields_ = [
+        ("Budget", ctypes.c_uint64),
+        ("CurrentUsage", ctypes.c_uint64),
+        ("AvailableForReservation", ctypes.c_uint64),
+        ("CurrentReservation", ctypes.c_uint64),
+    ]
+
+
+def _query_dxgi_vram_usage():
+    """Return (local_usage, local_budget, nonlocal_usage) in bytes for the primary discrete GPU."""
+    if sys.platform != "win32":
+        return None
+    try:
+        dxgi = ctypes.WinDLL("dxgi")
+        iid_factory4 = _DXGIGUID(
+            0x1BC6EA02, 0xEF36, 0x464F, (ctypes.c_ubyte * 8)(0xBF, 0x0C, 0x21, 0xCA, 0x39, 0xE5, 0x16, 0x8A)
+        )
+        iid_adapter3 = _DXGIGUID(
+            0x645967A4, 0x1392, 0x4310, (ctypes.c_ubyte * 8)(0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD)
+        )
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid_factory4), ctypes.byref(factory)) != 0 or not factory:
+            return None
+        vtable_f = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        enum_adapters = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+        )(vtable_f[12])
+        best = None
+        try:
+            idx = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                if enum_adapters(factory, idx, ctypes.byref(adapter)) != 0 or not adapter:
+                    break
+                idx += 1
+                try:
+                    vt_a = ctypes.cast(ctypes.cast(adapter, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    qi = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGIGUID), ctypes.POINTER(ctypes.c_void_p)
+                    )(vt_a[0])
+                    a3 = ctypes.c_void_p()
+                    if qi(adapter, ctypes.byref(iid_adapter3), ctypes.byref(a3)) == 0 and a3:
+                        try:
+                            vt_a3 = ctypes.cast(ctypes.cast(a3, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                            query_vmi = ctypes.WINFUNCTYPE(
+                                ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(_DXGIVideoMemoryInfo)
+                            )(vt_a3[14])
+                            loc, nloc = _DXGIVideoMemoryInfo(), _DXGIVideoMemoryInfo()
+                            if query_vmi(a3, 0, 0, ctypes.byref(loc)) == 0 and query_vmi(a3, 0, 1, ctypes.byref(nloc)) == 0:
+                                # Pick the adapter with non-zero NonLocal budget and largest Local usage (or budget).
+                                if nloc.Budget > 0 and loc.Budget > 512 * _MIB:
+                                    cand = (int(loc.CurrentUsage), int(loc.Budget), int(nloc.CurrentUsage))
+                                    if best is None or cand[0] > best[0] or (cand[0] == best[0] and cand[1] > best[1]):
+                                        best = cand
+                        finally:
+                            release_fn(vt_a3[2])(a3)
+                finally:
+                    release_fn(vt_a[2])(adapter)
+        finally:
+            release_fn(vtable_f[2])(factory)
+        return best
+    except OSError:
+        return None
+
+
+def _free_inactive_vbars(device, model_management, h3_model, h3_vbar):
+    """Free all non-H3 dynamic VBARs on `device`, scanning both ComfyUI and AIMDO live sets."""
+    reclaimed = 0
+    count = 0
+    seen = set()
+    if h3_vbar is not None:
+        seen.add(id(h3_vbar))
+    dev_idx = device.index
+
+    def _reclaim_one(vbar):
+        nonlocal reclaimed, count
+        if vbar is None or id(vbar) in seen:
+            return
+        seen.add(id(vbar))
+        loaded = int(vbar.loaded_size())
+        if loaded > 0:
+            freed = int(vbar.free_memory(loaded))
+            if freed > 0:
+                reclaimed += freed
+                count += 1
+
+    for loaded in list(model_management.current_loaded_models):
+        if loaded.device != device or loaded.is_dead():
+            continue
+        patcher = loaded.model
+        if not patcher.is_dynamic():
+            continue
+        other_model = getattr(patcher, "model", None)
+        if other_model is h3_model:
+            continue
+        _reclaim_one(getattr(other_model, "dynamic_vbars", {}).get(device))
+
+    live_vbars = getattr(_aimdo_model_vbar, "_live_vbars", None)
+    if live_vbars is not None:
+        for vbar in list(live_vbars):
+            if getattr(vbar, "device", None) == dev_idx:
+                _reclaim_one(vbar)
+
+    return reclaimed, count
+
+
+def _prepare_h3_sampling_vram(device, model_management, h3_model, transformer_options, first_forward):
+    """Keep H3 sampling under the Windows WDDM local VRAM budget.
+
+    On Windows XPU with OMNIXPU_DYNAMIC_VRAM_BOUNDARY_TRIM=0, entering pass 2
+    leaves the prior pass's high-watermark H3 VBAR plus MiniMaxH3VideoVAE's
+    VBAR (~2.68 GiB) resident. Allocating pass 2's ~5.9 GiB activation pool on
+    top pushes 1-2 GiB into WDDM Shared System Memory (PCIe paging thrash).
+    Evicting inactive VBARs and trimming only the tail excess of H3's VBAR at
+    this queue-safe boundary keeps activations 100% in local GDDR6 while
+    preserving the maximum safe resident VBAR working set.
+    """
+    if (
+        sys.platform != "win32"
+        or getattr(device, "type", None) != "xpu"
+        or os.environ.get("OMNIXPU_H3_PRE_SAMPLE_TRIM", "1") == "0"
+    ):
+        return
+
+    h3_vbar = getattr(h3_model, "dynamic_vbars", {}).get(device)
+    dev_idx = device.index
+
+    if first_forward:
+        torch.xpu.synchronize(device)
+        torch.xpu.empty_cache()
+        _empty_host_cache()
+
+        reclaimed_inactive, reclaimed_models = _free_inactive_vbars(
+            device, model_management, h3_model, h3_vbar
+        )
+
+        reclaimed_h3 = 0
+        estimated_peak = _estimate_h3_peak_reserved(h3_model, transformer_options)
+        stats = torch.xpu.memory_stats(device)
+        current_resv = int(stats.get("reserved_bytes.all.current", 0))
+        current_alloc = int(stats.get("allocated_bytes.all.current", 0))
+        if h3_vbar is not None and estimated_peak > 0 and int(h3_vbar.loaded_size()) > 0:
+            if _aimdo_control is not None and hasattr(_aimdo_control, "publish_torch_cached_bytes"):
+                _aimdo_control.publish_torch_cached_bytes(dev_idx, max(0, current_resv - current_alloc))
+            growth_needed = max(0, estimated_peak - current_resv)
+            probe_bytes = growth_needed + _PRE_SAMPLE_SLOT_CUSHION
+            aimdo_deficit = 0
+            if _aimdo_control is not None and hasattr(_aimdo_control, "get_xpu_memory_deficit"):
+                d = _aimdo_control.get_xpu_memory_deficit(dev_idx, probe_bytes)
+                if d is not None and d > 0:
+                    aimdo_deficit = int(d)
+            dxgi_deficit = 0
+            dxgi = _query_dxgi_vram_usage()
+            if dxgi is not None:
+                loc_used, loc_budget, nloc_used = dxgi
+                dxgi_deficit = max(0, loc_used + nloc_used + probe_bytes + _PRE_SAMPLE_PHYS_CUSHION - loc_budget)
+            phys_free, _ = torch.xpu.mem_get_info(device)
+            phys_deficit = max(0, probe_bytes + _PRE_SAMPLE_PHYS_CUSHION - int(phys_free))
+            shortfall = max(aimdo_deficit, dxgi_deficit, phys_deficit)
+            if shortfall > 0:
+                reclaimed_h3 = int(h3_vbar.free_memory(shortfall))
+
+        if reclaimed_inactive > 0 or reclaimed_h3 > 0:
+            phys_free_after, _ = torch.xpu.mem_get_info(device)
+            h3_loaded_after = int(h3_vbar.loaded_size()) if h3_vbar is not None else 0
+            log.info(
+                "[OmniXPU] H3 采样前显存整理: 释放非活跃VBAR=%.1f MiB (%d vbars) 裁剪H3尾部VBAR=%.1f MiB "
+                "H3常驻=%.1f MiB torch_resv=%.1f MiB 剩余物理显存=%.1f MiB 预估激活峰值=%.1f MiB",
+                reclaimed_inactive / _MIB,
+                reclaimed_models,
+                reclaimed_h3 / _MIB,
+                h3_loaded_after / _MIB,
+                current_resv / _MIB,
+                phys_free_after / _MIB,
+                estimated_peak / _MIB,
+            )
+        return
+
+    # Subsequent forwards: intervene immediately if WDDM spilled to Shared Memory or overcommitted Local.
+    deficit_now = 0
+    if _aimdo_control is not None and hasattr(_aimdo_control, "get_xpu_memory_deficit"):
+        d = _aimdo_control.get_xpu_memory_deficit(dev_idx, 0)
+        if d is not None and d > 0:
+            deficit_now = int(d)
+    dxgi = _query_dxgi_vram_usage()
+    nloc_now = dxgi[2] if dxgi is not None else 0
+    if deficit_now < _STEP_DEFICIT_RECOVER_THRESHOLD and nloc_now < _STEP_NONLOCAL_RECOVER_THRESHOLD:
+        return
+
+    torch.xpu.synchronize(device)
+    stats_before = torch.xpu.memory_stats(device)
+    peak_resv = int(stats_before.get("reserved_bytes.all.peak", 0))
+    resv_before = int(stats_before.get("reserved_bytes.all.current", 0))
+    torch.xpu.empty_cache()
+    _empty_host_cache()
+    reclaimed_inactive, _ = _free_inactive_vbars(device, model_management, h3_model, h3_vbar)
+    stats_after = torch.xpu.memory_stats(device)
+    resv_after = int(stats_after.get("reserved_bytes.all.current", 0))
+    alloc_after = int(stats_after.get("allocated_bytes.all.current", 0))
+    if _aimdo_control is not None and hasattr(_aimdo_control, "publish_torch_cached_bytes"):
+        _aimdo_control.publish_torch_cached_bytes(dev_idx, max(0, resv_after - alloc_after))
+
+    target_peak = max(peak_resv, _estimate_h3_peak_reserved(h3_model, transformer_options))
+    probe_bytes = max(0, target_peak - resv_after) + _PRE_SAMPLE_SLOT_CUSHION
+    aimdo_after = 0
+    if _aimdo_control is not None and hasattr(_aimdo_control, "get_xpu_memory_deficit"):
+        d_after = _aimdo_control.get_xpu_memory_deficit(dev_idx, probe_bytes)
+        if d_after is not None and d_after > 0:
+            aimdo_after = int(d_after)
+    phys_free, _ = torch.xpu.mem_get_info(device)
+    phys_after = max(0, probe_bytes + _PRE_SAMPLE_PHYS_CUSHION - int(phys_free))
+    shortfall = max(aimdo_after, phys_after, nloc_now)
+    reclaimed_h3 = 0
+    if shortfall > 0 and h3_vbar is not None and int(h3_vbar.loaded_size()) > 0:
+        reclaimed_h3 = int(h3_vbar.free_memory(shortfall))
+    log.info(
+        "[OmniXPU] H3 步间WDDM压力恢复: deficit=%.1f MiB shared=%.1f MiB torch_resv=%.1f->%.1f MiB "
+        "非活跃VBAR=%.1f MiB 裁剪H3尾部VBAR=%.1f MiB",
+        deficit_now / _MIB,
+        nloc_now / _MIB,
+        resv_before / _MIB,
+        resv_after / _MIB,
+        reclaimed_inactive / _MIB,
+        reclaimed_h3 / _MIB,
+    )
+
+
 def _install_scope(comfy_samplers, model_management, model_prefetch):
     original_sample = comfy_samplers.CFGGuider.sample
     original_make_queue = model_prefetch.make_prefetch_queue
@@ -408,13 +670,24 @@ def _install_scope(comfy_samplers, model_management, model_prefetch):
     def make_prefetch_queue(queue, device, transformer_options):
         global _logged
         nonlocal lookahead, lookahead_queue
+        is_h3_blocks = bool(h3_blocks and tuple(queue) == h3_blocks)
         if state["enabled"]:
             release_retired(wait=True)
             model_prefetch.cleanup_prefetch_queues()
+            if is_h3_blocks:
+                if lookahead is not None:
+                    lookahead.reclaim_bloated_cast_buffers()
+                _prepare_h3_sampling_vram(
+                    device, model_management, h3_model, transformer_options, first_forward=False
+                )
         if state["active"] and not state["enabled"] and device.type == "xpu":
             # Entering the first sampling step: the diffusion model is fully
             # loaded, so the extra streams can no longer disturb model loading.
             torch.xpu.current_stream(device).synchronize()
+            if is_h3_blocks:
+                _prepare_h3_sampling_vram(
+                    device, model_management, h3_model, transformer_options, first_forward=True
+                )
             model_management.NUM_STREAMS = _STREAMS
             model_management.args.force_non_blocking = True
             state["enabled"] = True
@@ -427,7 +700,7 @@ def _install_scope(comfy_samplers, model_management, model_prefetch):
                 _logged = True
         native_queue = original_make_queue(queue, device, transformer_options)
         if (lookahead_enabled and state["enabled"] and device.type == "xpu"
-                and native_queue is not None and h3_blocks and tuple(queue) == h3_blocks):
+                and native_queue is not None and is_h3_blocks):
             if lookahead is None:
                 lookahead = _BlockLookahead(
                     device, model_management, model_prefetch, ops, memory, h3_model, h3_blocks, activation_headroom,
